@@ -20,4 +20,9 @@ interface IUserService {
     String setKsuManager(String pkg) = 16;
     /** "1" = 强制走 vivo 收尾、"0" = 强制跳过、其它 = 由 conf 决定 */
     String setVivoMode(String mode) = 17;
+    /**
+     * 清理 /data/local/tmp 下本工具留下的临时文件，返回人话摘要。
+     * 不动 timer / timer.conf / timer.log / conf.d / ksud*（这些还在用）。
+     */
+    String cleanupTemp() = 18;
 }

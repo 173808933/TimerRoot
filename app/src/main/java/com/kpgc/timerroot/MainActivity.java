@@ -2903,7 +2903,8 @@ public class MainActivity extends Activity {
                 "查看上次运行日志",
                 "从 OTA 链接推导配置",
                 "检查 Shizuku 状态",
-                "只获取 root Shell（排障）"
+                "只获取 root Shell（排障）",
+                "清理临时文件"
         };
         new AlertDialog.Builder(this)
                 .setTitle(R.string.settings_title)
@@ -2945,11 +2946,44 @@ public class MainActivity extends Activity {
                         case 11:
                             confirmShellOnly();
                             break;
+                        case 12:
+                            cleanupTemp();
+                            break;
                         default:
                             break;
                     }
                 })
                 .setNegativeButton(R.string.settings_close, null)
+                .show();
+    }
+
+    /**
+     * 手动清理临时残留。
+     *
+     * 自动清理只覆盖"准备阶段之前"这一个时机；如果某个 timer.new 属于 root
+     * 或 SELinux 上下文不对，App 自己删不掉，只能靠这里给用户一个明确入口，
+     * 并把删不掉的名字报出来（通常是提示用 root 删或重启）。
+     */
+    private void cleanupTemp() {
+        if (service == null) {
+            toast("服务未连接，先点「开始提权」或「重新准备」");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("清理临时文件？")
+                .setMessage("/data/local/tmp 下的 timer.new、timer.new.<pid>、"
+                        + "timer.<pid>.conf 会被删除。\n\n"
+                        + "不会动 timer、timer.conf、运行日志和导入的 conf。")
+                .setPositiveButton("清理", (d, w) -> {
+                    try {
+                        String r = service.cleanupTemp();
+                        addLog("清理：" + r);
+                        toast(r);
+                    } catch (Throwable t) {
+                        toast("清理失败：" + t);
+                    }
+                })
+                .setNegativeButton("取消", null)
                 .show();
     }
 

@@ -83,6 +83,10 @@ public class UserService extends IUserService.Stub {
     @Override
     public String install(String apk) {
         try {
+            // 准备阶段的必要前置：先清自己上次留下的临时文件。
+            // 不清的话，timer.new 一旦被别的身份占用，本次写入就是 EACCES
+            // （详见 writeBinaryRobust 的注释）。这里不删 timer.log，用户还要看。
+            cleanStaleTemp();
             String release = execOut("uname -r").trim();
             String confPicked = null;
             try (ZipFile zf = new ZipFile(apk)) {
@@ -978,6 +982,100 @@ public class UserService extends IUserService.Stub {
      *   2) 删完还写不进去，就换 /data/local/tmp/timer.<pid>.conf
      * 三条路径都会把文件设成 world-readable，保证 timer 进程（shell）能读。
      */
+    /**
+     * 判断某个 /data/local/tmp 下的文件名是否属于"本工具可清的临时残留"。
+     *
+     * 只认三类：
+     *   timer.new              本次马上要重写的目标
+     *   timer.new.<pid>        上次写不进去时回退用的唯一名
+     *   timer.<pid>.conf       上次回退用的 conf 副本（当前进程自己那份除外）
+     *
+     * 明确不动：timer（还要按固定路径调用）、timer.conf（当前有效）、
+     * timer.log（用户要看上次日志）、conf.d（用户导入的配置）、ksud*（late-load 要用）。
+     */
+    private boolean isTempArtifact(String name) {
+        if ("timer.new".equals(name)) {
+            return true;
+        }
+        if (name.startsWith("timer.new.")) {
+            return true;
+        }
+        if (name.startsWith("timer.") && name.endsWith(".conf")) {
+            String mid = name.substring("timer.".length(), name.length() - ".conf".length());
+            if (!mid.matches("\\d+")) {
+                return false;
+            }
+            try {
+                return Integer.parseInt(mid) != android.os.Process.myPid();
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 准备阶段的前置清理：把会绊住本次写入的残留删掉。
+     *
+     * 时机很关键 —— 必须在这里（install 入口）而不是 App 启动时：
+     * 启动时还没拿到 shell 身份，且删 timer.log 会毁掉"上次日志"。
+     */
+    private void cleanStaleTemp() {
+        File[] list = new File("/data/local/tmp").listFiles();
+        if (list == null) {
+            return;
+        }
+        for (File f : list) {
+            if (!isTempArtifact(f.getName())) {
+                continue;
+            }
+            if (!f.delete()) {
+                shell("rm -f '" + f.getAbsolutePath() + "' 2>&1");
+            }
+            if (f.exists()) {
+                android.util.Log.w("TimerRoot", "清理失败（可能属主是 root）：" + f);
+            }
+        }
+    }
+
+    @Override
+    public String cleanupTemp() {
+        File[] list = new File("/data/local/tmp").listFiles();
+        if (list == null) {
+            return "无法读取 /data/local/tmp";
+        }
+        int gone = 0;
+        int stuck = 0;
+        long freed = 0;
+        StringBuilder stuckNames = new StringBuilder();
+        for (File f : list) {
+            if (!isTempArtifact(f.getName())) {
+                continue;
+            }
+            long len = f.length();
+            if (!f.delete()) {
+                shell("rm -f '" + f.getAbsolutePath() + "' 2>&1");
+            }
+            if (f.exists()) {
+                stuck++;
+                stuckNames.append(' ').append(f.getName());
+            } else {
+                gone++;
+                freed += len;
+            }
+        }
+        String size = freed >= 1024 * 1024
+                ? String.format(java.util.Locale.US, "%.1f MB", freed / 1048576.0)
+                : (freed / 1024) + " KB";
+        if (gone == 0 && stuck == 0) {
+            return "没有需要清理的临时文件";
+        }
+        String tail = stuck == 0
+                ? ""
+                : "；" + stuck + " 个删不掉（需 root）：" + stuckNames;
+        return "已清理 " + gone + " 个，释放 " + size + tail;
+    }
+
     /**
      * 把 exploit 二进制落到 /data/local/tmp，返回实际写入的路径。
      *
