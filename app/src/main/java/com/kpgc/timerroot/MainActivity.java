@@ -187,7 +187,6 @@ public class MainActivity extends Activity {
     private TextView detailMgr;
     private TextView detailVivo;
     private TextView detailLink;
-    private TextView detailTemp;
     private TextView detailSelinux;
     private TextView detailSeccomp;
     private TextView detailRootState;
@@ -824,9 +823,6 @@ public class MainActivity extends Activity {
         detailLink = addRow(detailBody, R.string.detail_link, "-");
         detailLink.setText(adbMode() ? "ADB 无线调试（点一下换）" : "Shizuku（点一下换）");
         ((View) detailLink.getParent()).setOnClickListener(v -> showLinkPicker());
-
-        detailTemp = addRow(detailBody, R.string.detail_temp, "点此清理");
-        ((View) detailTemp.getParent()).setOnClickListener(v -> cleanupTemp());
 
         card.addView(detailBody);
 
@@ -1982,39 +1978,6 @@ public class MainActivity extends Activity {
             detailLink.setText(adb ? "ADB 无线调试（点一下换）" : "Shizuku（点一下换）");
         }
         refreshAdbStatus();
-    }
-
-    /**
-     * 手动清理 /data/local/tmp 下的临时残留。
-     *
-     * install() 入口已自动清一次，但那只在"准备"时生效；如果某个 timer.new
-     * 属主是 root 或 SELinux 上下文不对，App 删不掉，需要用户主动触发并看到
-     * 具体是哪个文件名被挡住了。
-     */
-    private void cleanupTemp() {
-        if (service == null) {
-            toast("服务未连接，先点「开始提权」或「准备」");
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("清理临时文件？")
-                .setMessage("/data/local/tmp 下的 timer.new、timer.new.<pid>、"
-                        + "timer.<pid>.conf 会被删除。\n\n"
-                        + "不会动 timer、timer.conf、运行日志和导入的 conf。")
-                .setPositiveButton("清理", (d, w) -> {
-                    try {
-                        String r = service.cleanupTemp();
-                        addLog("清理：" + r);
-                        toast(r);
-                        if (detailTemp != null) {
-                            detailTemp.setText("点此清理");
-                        }
-                    } catch (Throwable t) {
-                        toast("清理失败：" + t);
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
     }
 
     private void showLinkPicker() {
