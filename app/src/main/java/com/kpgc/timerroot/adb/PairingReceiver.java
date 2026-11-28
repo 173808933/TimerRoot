@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.util.Log;
 
+import com.kpgc.timerroot.MainActivity;
+
 import java.util.function.Consumer;
 
 /**
@@ -25,6 +27,7 @@ public class PairingReceiver extends BroadcastReceiver {
 
     /** Activity 在前台时挂上来收日志；为 null 就只写通知。 */
     public static volatile Consumer<String> UI_LOG;
+    public static volatile Runnable UI_STATE_CHANGED;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -37,6 +40,14 @@ public class PairingReceiver extends BroadcastReceiver {
         if (code.isEmpty()) {
             log("[adb] 配对码为空");
             Log.w(TAG, "empty pairing code, intent=" + intent);
+            PairingNotification.show(context);
+            return;
+        }
+        if (!code.matches("[0-9]{6}")) {
+            log("[adb] 配对码必须是 6 位数字");
+            PairingNotification.result(context, false, false, "配对码必须是 6 位数字，请重新输入");
+            AdbLink.stopPairWatcher();
+            notifyUiStateChanged();
             return;
         }
         Log.i(TAG, "got code len=" + code.length());
@@ -46,6 +57,8 @@ public class PairingReceiver extends BroadcastReceiver {
         new Thread(() -> {
             String pair = "配对异常";
             String conn = "";
+            boolean paired = false;
+            boolean connected = false;
             try {
                 // watcher 在点「配对并连接」时就起来了，正常会有缓存；
                 // 没缓存（用户直接开弹窗再输码）才现场等
@@ -55,33 +68,66 @@ public class PairingReceiver extends BroadcastReceiver {
                 if (ep == null) {
                     pair = "没发现配对服务：确认配对弹窗还开着。\n"
                             + "也可以回 App 点「手动填端口」，填弹窗上显示的那个端口。";
-                    PairingNotification.result(app, false, pair);
-                    AdbLink.stopPairWatcher();
-                    pending.finish();
-                    return;
-                }
-                log("[adb] 配对端点 " + ep);
-                AdbLink link = AdbLink.get(app);
-                Log.i(TAG, "pairing against " + ep);
-                pair = link.doPair(ep, code);
-                Log.i(TAG, "pair result: " + pair);
-                if (pair.startsWith("配对成功")) {
-                    Thread.sleep(800);
-                    conn = link.doConnect();
+                } else {
+                    log("[adb] 配对端点 " + ep);
+                    AdbLink link = AdbLink.get(app);
+                    Log.i(TAG, "pairing against " + ep);
+                    pair = link.doPair(ep, code);
+                    paired = pair.startsWith("配对成功");
+                    Log.i(TAG, "pair result: " + pair);
+                    if (paired) {
+                        Thread.sleep(500);
+                        conn = link.doConnect();
+                        connected = link.shellReady();
+                    }
                 }
             } catch (Throwable t) {
                 pair = "配对异常：" + t;
                 Log.e(TAG, "pairing failed", t);
+            } finally {
+                log("[adb] " + pair);
+                if (!conn.isEmpty()) {
+                    log("[adb] " + conn);
+                }
+                String result = pair + (conn.isEmpty() ? "" : "\n" + conn);
+                try {
+                    PairingNotification.result(app, connected, paired, result);
+                } catch (Throwable t) {
+                    Log.w(TAG, "could not publish pairing result", t);
+                }
+                if (connected) {
+                    bringMainToFront(app);
+                }
+                try {
+                    AdbLink.stopPairWatcher();
+                    notifyUiStateChanged();
+                } finally {
+                    pending.finish();
+                }
             }
-            log("[adb] " + pair);
-            if (!conn.isEmpty()) {
-                log("[adb] " + conn);
-            }
-            PairingNotification.result(app, pair.startsWith("配对成功"),
-                    pair + (conn.isEmpty() ? "" : "\n" + conn));
-            AdbLink.stopPairWatcher();
-            pending.finish();
         }).start();
+    }
+
+    private static void bringMainToFront(Context context) {
+        try {
+            Intent i = new Intent(context, MainActivity.class)
+                    .setAction(MainActivity.ACTION_ADB_CONNECTED)
+                    .setPackage(context.getPackageName())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            context.startActivity(i);
+        } catch (Throwable t) {
+            Log.w(TAG, "could not return to main activity", t);
+        }
+    }
+
+    private static void notifyUiStateChanged() {
+        Runnable callback = UI_STATE_CHANGED;
+        if (callback != null) {
+            callback.run();
+        }
     }
 
     private static void log(String s) {

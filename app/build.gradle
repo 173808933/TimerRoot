@@ -6,12 +6,16 @@ android {
     namespace 'com.kpgc.timerroot'
     compileSdk 36
 
+    buildFeatures {
+        aidl true
+    }
+
     defaultConfig {
         applicationId 'com.kpgc.timerroot'
         minSdk 29
         targetSdk 29
-        versionCode 91
-        versionName '0.90'
+        versionCode 92
+        versionName '0.91'
     }
 
     buildTypes {
@@ -29,6 +33,7 @@ android {
 }
 
 dependencies {
+    implementation fileTree(dir: 'libs', include: ['*.jar'])
     implementation 'dev.rikka.shizuku:api:13.1.5'
     implementation 'dev.rikka.shizuku:provider:13.1.5'
 }
