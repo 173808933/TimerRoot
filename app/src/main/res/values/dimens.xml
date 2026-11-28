@@ -8,32 +8,20 @@
     <dimen name="space_xl">20dp</dimen>
 
     <!-- 页面左右 margin -->
-    <dimen name="page_margin">16dp</dimen>
+    <dimen name="page_margin">20dp</dimen>
 
     <!-- 圆角 -->
-    <dimen name="radius_card">18dp</dimen>
-    <dimen name="radius_sub">12dp</dimen>
+    <dimen name="radius_card">20dp</dimen>
+    <dimen name="radius_sub">16dp</dimen>
     <dimen name="radius_log">12dp</dimen>
     <dimen name="radius_pill">999dp</dimen>
-    <dimen name="radius_button">14dp</dimen>
-
-    <!-- 检查点 stepper -->
-    <dimen name="stage_rail_width">28dp</dimen>
-    <dimen name="stage_dot_size">26dp</dimen>
-    <dimen name="stage_line_width">2dp</dimen>
-
-    <!-- 底部操作区 -->
-    <dimen name="action_button_height">52dp</dimen>
-    <dimen name="action_secondary_height">40dp</dimen>
-
-    <!-- 折叠日志区高度 -->
-    <dimen name="log_height">236dp</dimen>
 
     <!-- 字号 -->
-    <dimen name="text_title">24sp</dimen>
-    <dimen name="text_card_title">15sp</dimen>
-    <dimen name="text_body">15sp</dimen>
-    <dimen name="text_sub">13sp</dimen>
+    <dimen name="text_title">28sp</dimen>
+    <dimen name="text_card_title">17sp</dimen>
+    <dimen name="text_body">16sp</dimen>
+    <dimen name="text_sub">14sp</dimen>
     <dimen name="text_helper">12sp</dimen>
-    <dimen name="text_log">12sp</dimen>
+    <dimen name="text_log">13sp</dimen>
+    <dimen name="text_log_line">12sp</dimen>
 </resources>

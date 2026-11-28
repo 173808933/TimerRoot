@@ -2,14 +2,14 @@
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_pressed="true">
         <shape android:shape="rectangle">
-            <solid android:color="@color/surface_pressed" />
-            <corners android:radius="@dimen/radius_sub" />
+            <solid android:color="@color/danger_pressed" />
+            <corners android:radius="@dimen/radius_pill" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
-            <solid android:color="@android:color/transparent" />
-            <corners android:radius="@dimen/radius_sub" />
+            <solid android:color="@color/danger" />
+            <corners android:radius="@dimen/radius_pill" />
         </shape>
     </item>
 </selector>

@@ -1,27 +1,23 @@
 package com.kpgc.timerroot;
 
-import android.animation.ObjectAnimator;
-import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.ComponentName;
 import android.content.Context;
-import android.content.Intent;
 import android.content.ServiceConnection;
-import android.content.res.Configuration;
-import android.database.Cursor;
 import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
 import android.os.Build;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.OpenableColumns;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.provider.OpenableColumns;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -31,25 +27,33 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.TextView;
 
 import java.io.File;
-import java.io.FileOutputStream;
+import java.util.regex.Pattern;
+import java.util.regex.Matcher;
 import java.io.InputStream;
+import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.Locale;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import com.kpgc.timerroot.adb.AdbFlow;
 import com.kpgc.timerroot.adb.AdbLink;
 import com.kpgc.timerroot.adb.PairingNotification;
 import com.kpgc.timerroot.adb.PairingReceiver;
 
+import io.github.muntashirakon.adb.android.AdbMdns;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import rikka.shizuku.Shizuku;
+
+import java.lang.reflect.Method;
 
 /**
  * Front end for CVE-2026-98260 (posix CPU timer UAF).
@@ -57,40 +61,11 @@ import rikka.shizuku.Shizuku;
  * The exploit cannot run in this process (an app is untrusted_app and cannot
  * read /sys/kernel/tracing), so it runs through a Shizuku user service that
  * Shizuku starts as the shell user (uid 2000, u:r:shell:s0).
- *
- * 界面：设备与配置卡 + 6 个可视化检查点 + 折叠原始日志 + 底部固定操作区。
- * 检查点完全由日志行推导，不改变任何提权流程。
  */
 public class MainActivity extends Activity {
 
     private static final String TAG = "TimerRoot";
     private static final int REQUEST_CODE = 1001;
-    private static final int REQ_CONF = 0x0C0F;
-    private static final int REQ_IMG = 0x0C10;
-    private static final int REQ_NOTIF = 0x0A11;
-
-    private static final String PREF_VIVO = "vivo_mode";   // auto | on | off
-    private static final String PREF_LINK = "link_mode";   // shizuku | adb
-
-    // ---- 检查点状态 ----
-    private static final int STAGE_COUNT = 6;
-    private static final int ST_PENDING = 0;
-    private static final int ST_ACTIVE = 1;
-    private static final int ST_SUCCESS = 2;
-    private static final int ST_RETRY = 3;
-    private static final int ST_FAILED = 4;
-
-    // ---- 日志关键字（timer 原生输出） ----
-    private static final Pattern P_CONF_INSTALL =
-            Pattern.compile("release=([^,\\s]+),\\s*conf=([^\\s(]+)");
-    private static final Pattern P_CONF_IMPORT =
-            Pattern.compile("^release\\s*=\\s*(\\S+)\\s*$");
-    private static final Pattern P_PID = Pattern.compile("\\[\\+\\] pid=(\\d+)");
-    private static final Pattern P_COUNT = Pattern.compile("count=(\\d+)");
-    private static final Pattern P_SLIDE = Pattern.compile("slide=(0x[0-9a-fA-F]+)");
-    private static final Pattern P_UID = Pattern.compile("child report uid=(\\d+)");
-    private static final Pattern P_ATTEMPT = Pattern.compile("attempt[= ](\\d+)");
-    private static final Pattern P_RC = Pattern.compile("\\[ksu\\] rc=(-?\\d+)");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
@@ -102,57 +77,31 @@ public class MainActivity extends Activity {
     /** 本次进程是否已经自动准备过（失败也置位，避免反复清后台）。 */
     private boolean autoPrepared;
     private boolean rootOpen;
-    /** 提权进行中：主按钮变中止，次要操作禁用。 */
-    private boolean running;
-    private volatile boolean abortRequested;
 
-    // ---- 检查点数据 ----
-    private final int[] stageState = new int[STAGE_COUNT];
-    private final int[] stageAttempts = new int[STAGE_COUNT];
-    private final String[] stageDetail = new String[STAGE_COUNT];
-    private final String[] stageHint = new String[STAGE_COUNT];
-    private final StageRow[] stageRows = new StageRow[STAGE_COUNT];
-    private int plantNoZombie;
-    private int pulseIndex = -1;
-    private ObjectAnimator pulseAnim;
-    /** 最近一次导入的 conf release，用于把「不匹配」提示说具体。 */
-    private String lastConfRelease;
-
-    // ---- 顶部：状态 + 设备卡 ----
-    private TextView statusChip;
+    // ---- 状态总览卡 (A) ----
     private TextView statusTitle;
     private TextView statusSubtitle;
-    private TextView devModel;
-    private TextView devKernel;
-    private TextView devConf;
+    private TextView statusSummary;
 
-    // ---- 检查点卡 ----
-    private LinearLayout stageContainer;
-    private TextView stageCounter;
+    // ---- 引导/依赖卡 (B) ----
+    private LinearLayout guideCard;
+    private TextView[] stepDots;
+    private TextView[] stepLabels;
+    private LinearLayout guideBanner;
+    private TextView bannerText;
 
-    // ---- 折叠日志 ----
-    private FrameLayout logBody;
-    private ScrollView logScroll;
-    private TextView logText;
-    private TextView logToggle;
-    private TextView logChevron;
-    private TextView backToBottomBtn;
-    private boolean autoScroll = true;
-
-    // ---- 底部操作区 ----
-    private TextView primaryBtn;
-    private TextView primaryHint;
-    private TextView secImport;
-    private TextView secPick;
-    private TextView secSettings;
-    private TextView secExport;
-
-    // ---- ADB 卡 ----
+    // ---- 主操作区 (C) ----
+    private LinearLayout actionsCard;
     private LinearLayout adbCard;
     private TextView adbStatus;
     private volatile boolean adbReadyCache;
+    private TextView actionShellOnlyBtn;
+    private TextView actionShellOnlyHint;
+    private TextView actionOneTapBtn;
+    private TextView actionOneTapHint;
+    private TextView actionStopBtn;
 
-    // ---- 设备详情卡 ----
+    // ---- 设备详情卡 (D) ----
     private LinearLayout detailBody;
     private TextView detailChevron;
     private TextView detailModel;
@@ -163,9 +112,21 @@ public class MainActivity extends Activity {
     private TextView detailMgr;
     private TextView detailVivo;
     private TextView detailLink;
+    private TextView detailTemp;
     private TextView detailSelinux;
     private TextView detailSeccomp;
     private TextView detailRootState;
+
+    // ---- 日志 (Log 页) ----
+    private TextView logText;
+    private LinearLayout homePage;
+    private LinearLayout logPage;
+    private TextView tabHome;
+    private TextView tabLog;
+    private ScrollView logScroll;
+    private boolean autoScroll = true;
+    private TextView backToBottomBtn;
+    private FrameLayout logContainer;
 
     private String ksud = "-";
     private String ksu = "unknown";
@@ -173,23 +134,13 @@ public class MainActivity extends Activity {
     private String selinux = "-";
     private String seccomp = "-";
 
-    // ---- 颜色（按 DayNight 从资源取） ----
-    private int cBg;
-    private int cSurfaceMuted;
-    private int cBorder;
-    private int cTextPrimary;
-    private int cTextSecondary;
-    private int cTextTertiary;
-    private int cAccent;
-    private int cAccentSoft;
-    private int cOnAccent;
-    private int cSuccess;
-    private int cSuccessBg;
-    private int cDanger;
-    private int cDangerBg;
-    private int cWarn;
-    private int cWarnBg;
-    private int cLogText;
+    private int colorBg;
+    private int colorTextPrimary;
+    private int colorTextSecondary;
+    private int colorTextWeak;
+    private int colorGreen;
+    private int colorRed;
+    private int colorAmber;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
@@ -216,53 +167,48 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         Log.i(TAG, "onCreate");
 
+        // 背景模糊：API 31+ 用窗口级模糊，API 30 降级为玻璃 solid alpha 提到 18%。
+        // setBackgroundBlur* 是隐藏 API（@hide），不能直接引用（纯 SDK 编译会失败），
+        // 故走反射，失败则静默降级为 solid alpha 玻璃。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            applyBackgroundBlur();
+        }
+
         loadColors();
-        applySystemBars();
 
         final FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(cBg);
+        // 背景：风景照（居中裁剪铺满），玻璃卡片叠在其上
+        android.widget.ImageView bg = new android.widget.ImageView(this);
+        bg.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        bg.setImageResource(R.drawable.bg_landscape);
+        bg.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        root.addView(bg, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             v.setPadding(0, insets.getSystemWindowInsetTop(), 0,
                     insets.getSystemWindowInsetBottom());
             return insets;
         });
 
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        root.addView(column, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        homePage = buildHome();
+        logPage = buildLog();
+        logPage.setVisibility(View.GONE);
 
-        column.addView(buildHeader());
+        FrameLayout.LayoutParams fill = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        fill.bottomMargin = dp(58);
+        root.addView(homePage, fill);
+        root.addView(logPage, fill);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setClipToPadding(false);
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(20), dp(4), dp(20), dp(24));
-        scroll.addView(body);
-        column.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        body.addView(buildDeviceCard());
-        body.addView(spacer(12));
-        body.addView(buildStageCard());
-        body.addView(spacer(12));
-
-        adbCard = buildAdbCard();
-        adbCard.setVisibility(View.GONE);
-        body.addView(adbCard);
-
-        body.addView(buildDetailsCard());
-        body.addView(spacer(12));
-        body.addView(buildLogCard());
-
-        column.addView(buildBottomBar());
+        LinearLayout bottom = buildBottomBar();
+        FrameLayout.LayoutParams barParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(58), Gravity.BOTTOM);
+        root.addView(bottom, barParams);
 
         setContentView(root);
+        showTab(0);
         refreshDetails();
         applyLinkMode();
-        renderStages();
         addLog("TimerRoot 已就绪");
         if (safePing() && safePermission() == 0) {
             bindService();
@@ -270,475 +216,321 @@ public class MainActivity extends Activity {
     }
 
     private void loadColors() {
-        cBg = color(R.color.bg);
-        cSurfaceMuted = color(R.color.surface_muted);
-        cBorder = color(R.color.border);
-        cTextPrimary = color(R.color.text_primary);
-        cTextSecondary = color(R.color.text_secondary);
-        cTextTertiary = color(R.color.text_tertiary);
-        cAccent = color(R.color.accent);
-        cAccentSoft = color(R.color.accent_soft);
-        cOnAccent = color(R.color.on_accent);
-        cSuccess = color(R.color.success);
-        cSuccessBg = color(R.color.success_bg);
-        cDanger = color(R.color.danger);
-        cDangerBg = color(R.color.danger_bg);
-        cWarn = color(R.color.warn);
-        cWarnBg = color(R.color.warn_bg);
-        cLogText = color(R.color.log_text);
+        colorBg = getResources().getColor(R.color.bg);
+        colorTextPrimary = getResources().getColor(R.color.text_primary);
+        colorTextSecondary = getResources().getColor(R.color.text_secondary);
+        colorTextWeak = getResources().getColor(R.color.text_weak);
+        colorGreen = getResources().getColor(R.color.state_green);
+        colorRed = getResources().getColor(R.color.state_red);
+        colorAmber = getResources().getColor(R.color.state_amber);
     }
 
-    private int color(int res) {
-        return getResources().getColor(res, getTheme());
-    }
-
-    /** 背景/状态栏跟随 DayNight，避免深色模式下顶部留一条白边。 */
-    private void applySystemBars() {
-        getWindow().setBackgroundDrawable(new ColorDrawable(cBg));
-        getWindow().setStatusBarColor(cBg);
-        getWindow().setNavigationBarColor(cBg);
-        boolean night = (getResources().getConfiguration().uiMode
-                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        int flags = night ? 0
-                : (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        getWindow().getDecorView().setSystemUiVisibility(flags);
+    /** 反射调用 Window#setBackgroundBlurEnabled / setBackgroundBlurRadius（隐藏 API）。 */
+    private void applyBackgroundBlur() {
+        try {
+            android.view.Window w = getWindow();
+            Method enable = android.view.Window.class.getMethod("setBackgroundBlurEnabled", boolean.class);
+            enable.invoke(w, true);
+            Method radius = android.view.Window.class.getMethod("setBackgroundBlurRadius", int.class);
+            radius.invoke(w, 64);
+        } catch (Throwable t) {
+            Log.i(TAG, "background blur unavailable (fallback to solid alpha): " + t);
+        }
     }
 
     // ------------------------------------------------------------------ UI
 
-    private View buildHeader() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(20), dp(14), dp(20), dp(6));
+    private LinearLayout buildHome() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(android.graphics.Color.TRANSPARENT);
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(12), dp(20), dp(20));
+        scroll.addView(body);
+        page.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 大标题
         TextView title = new TextView(this);
         title.setText(R.string.title_home);
-        title.setTextColor(cTextPrimary);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        title.setTextColor(colorTextPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        bar.addView(title, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        title.setLineSpacing(0f, 1.3f);
+        body.addView(title);
+        body.addView(spacer(12));
 
-        statusChip = new TextView(this);
-        statusChip.setText(R.string.chip_pending);
-        statusChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        statusChip.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        statusChip.setPadding(dp(10), dp(4), dp(10), dp(4));
-        bar.addView(statusChip);
-        return bar;
+        // ---- A 状态总览卡（置顶不折叠） ----
+        body.addView(buildStatusCard());
+        body.addView(spacer(12));
+
+        // ---- B 引导/依赖卡 ----
+        guideCard = buildGuideCard();
+        body.addView(guideCard);
+        body.addView(spacer(12));
+
+        // ---- C 主操作区 ----
+        actionsCard = buildActionsCard();
+        body.addView(actionsCard);
+        body.addView(spacer(12));
+
+        // ---- C2 ADB 直连（仅 ADB 模式显示） ----
+        adbCard = buildAdbCard();
+        body.addView(adbCard);
+        body.addView(spacer(12));
+
+        // ---- D 设备详情卡（默认折叠） ----
+        body.addView(buildDetailsCard());
+        body.addView(spacer(12));
+
+        // ---- E 工具区 ----
+        body.addView(buildToolsCard());
+
+        return page;
     }
 
-    private LinearLayout buildDeviceCard() {
-        LinearLayout card = card();
+    private LinearLayout buildStatusCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setBackgroundResource(R.drawable.bg_glass_card);
 
         statusTitle = new TextView(this);
         statusTitle.setText(R.string.status_disconnected);
-        statusTitle.setTextColor(cTextPrimary);
-        statusTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        statusTitle.setTextColor(colorTextPrimary);
+        statusTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
         statusTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        statusTitle.setLineSpacing(0f, 1.3f);
         card.addView(statusTitle);
 
         statusSubtitle = new TextView(this);
         statusSubtitle.setText(R.string.status_disconnected);
-        statusSubtitle.setTextColor(cTextSecondary);
-        statusSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        statusSubtitle.setLineSpacing(0f, 1.4f);
-        statusSubtitle.setPadding(0, dp(2), 0, 0);
+        statusSubtitle.setTextColor(colorTextSecondary);
+        statusSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        statusSubtitle.setLineSpacing(0f, 1.5f);
         card.addView(statusSubtitle);
 
-        card.addView(hLine(12, 4));
+        card.addView(spacer(8));
 
-        devModel = infoRow(card, R.string.label_model);
-        devKernel = infoRow(card, R.string.label_kernel);
-        devConf = infoRow(card, R.string.label_conf);
+        statusSummary = new TextView(this);
+        statusSummary.setTextColor(colorTextWeak);
+        statusSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        statusSummary.setLineSpacing(0f, 1.5f);
+        card.addView(statusSummary);
+
         return card;
     }
 
-    private TextView infoRow(LinearLayout parent, int labelRes) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(5), 0, dp(5));
-
-        TextView name = new TextView(this);
-        name.setText(labelRes);
-        name.setTextColor(cTextTertiary);
-        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        row.addView(name, new LinearLayout.LayoutParams(dp(56),
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView value = new TextView(this);
-        value.setTextColor(cTextPrimary);
-        value.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        value.setLineSpacing(0f, 1.35f);
-        row.addView(value, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        parent.addView(row);
-        return value;
-    }
-
-    private LinearLayout buildStageCard() {
-        LinearLayout card = card();
-
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = new TextView(this);
-        title.setText(R.string.stage_title);
-        title.setTextColor(cTextPrimary);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        head.addView(title, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        stageCounter = new TextView(this);
-        stageCounter.setText("0/6");
-        stageCounter.setTextColor(cTextTertiary);
-        stageCounter.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        head.addView(stageCounter);
-        card.addView(head);
-        card.addView(spacer(12));
-
-        stageContainer = new LinearLayout(this);
-        stageContainer.setOrientation(LinearLayout.VERTICAL);
-        String[] names = {
-                getString(R.string.stage_conf),
-                getString(R.string.stage_env),
-                getString(R.string.stage_base),
-                getString(R.string.stage_slide),
-                getString(R.string.stage_cred),
-                getString(R.string.stage_ksu)
-        };
-        for (int i = 0; i < STAGE_COUNT; i++) {
-            addStageRow(i, names[i]);
-        }
-        card.addView(stageContainer);
-
-        TextView risk = new TextView(this);
-        risk.setText(R.string.risk_hint);
-        risk.setTextColor(cTextTertiary);
-        risk.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        risk.setLineSpacing(0f, 1.4f);
-        risk.setPadding(0, dp(8), 0, 0);
-        card.addView(risk);
-        return card;
-    }
-
-    private void addStageRow(int index, String name) {
-        StageRow sr = new StageRow();
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-
-        LinearLayout rail = new LinearLayout(this);
-        rail.setOrientation(LinearLayout.VERTICAL);
-        rail.setGravity(Gravity.CENTER_HORIZONTAL);
-
-        sr.dot = new TextView(this);
-        sr.dot.setGravity(Gravity.CENTER);
-        sr.dot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        sr.dot.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        sr.dot.setText(String.valueOf(index + 1));
-        rail.addView(sr.dot, new LinearLayout.LayoutParams(
-                dp(26), dp(26)));
-
-        sr.line = new View(this);
-        LinearLayout.LayoutParams lineLp = new LinearLayout.LayoutParams(
-                dp(2), 0, 1f);
-        lineLp.topMargin = dp(4);
-        rail.addView(sr.line, lineLp);
-
-        row.addView(rail, new LinearLayout.LayoutParams(
-                dp(28), ViewGroup.LayoutParams.MATCH_PARENT));
-
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(12), 0, 0, index == STAGE_COUNT - 1 ? dp(2) : dp(18));
-
-        sr.name = new TextView(this);
-        sr.name.setText(name);
-        sr.name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        sr.name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        content.addView(sr.name);
-
-        sr.status = new TextView(this);
-        sr.status.setText(R.string.st_pending);
-        sr.status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        sr.status.setPadding(0, dp(2), 0, 0);
-        content.addView(sr.status);
-
-        sr.detail = new TextView(this);
-        sr.detail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        sr.detail.setLineSpacing(0f, 1.35f);
-        sr.detail.setPadding(0, dp(2), 0, 0);
-        sr.detail.setVisibility(View.GONE);
-        content.addView(sr.detail);
-
-        row.addView(content, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        stageContainer.addView(row);
-        stageRows[index] = sr;
-    }
-
-    private LinearLayout buildLogCard() {
+    private LinearLayout buildGuideCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.ui_card);
-
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(14), dp(10), dp(14), dp(10));
-        head.setMinimumHeight(dp(48));
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setBackgroundResource(R.drawable.bg_glass_card);
 
         TextView title = new TextView(this);
-        title.setText(R.string.log_title);
-        title.setTextColor(cTextPrimary);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setText(R.string.guide_title);
+        title.setTextColor(colorTextPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        head.addView(title, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        title.setLineSpacing(0f, 1.3f);
+        card.addView(title);
+        card.addView(spacer(12));
 
-        head.addView(logAction(R.string.log_export, v -> exportLog()));
-        head.addView(logAction(R.string.log_copy, v -> copyLog()));
-        head.addView(logAction(R.string.log_clear, v -> confirmClearLog()));
+        // 3 步进度：Shizuku → 准备 → 一键 root + KernelSU
+        String[] labels = {
+                getString(R.string.step_shizuku),
+                getString(R.string.step_prepare),
+                getString(R.string.step_root)
+        };
+        stepDots = new TextView[labels.length];
+        stepLabels = new TextView[labels.length];
+        for (int i = 0; i < labels.length; i++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(6), 0, dp(6));
 
-        logToggle = new TextView(this);
-        logToggle.setText(R.string.log_expand);
-        logToggle.setTextColor(cTextSecondary);
-        logToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        logToggle.setPadding(dp(6), dp(6), dp(6), dp(6));
-        head.addView(logToggle);
+            TextView dot = new TextView(this);
+            dot.setText("•");
+            dot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+            dot.setGravity(Gravity.CENTER);
+            dot.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
+            dot.setTextColor(colorTextWeak);
+            stepDots[i] = dot;
+            row.addView(dot);
 
-        logChevron = new TextView(this);
-        logChevron.setCompoundDrawablesWithIntrinsicBounds(0, 0,
-                R.drawable.ic_chevron_down, 0);
-        logChevron.setRotation(90f);
-        head.addView(logChevron);
+            TextView label = new TextView(this);
+            label.setText(labels[i]);
+            label.setTextColor(colorTextSecondary);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+            label.setLineSpacing(0f, 1.5f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = dp(12);
+            row.addView(label, lp);
+            stepLabels[i] = label;
 
-        head.setOnClickListener(v -> toggleLog());
-        card.addView(head);
+            card.addView(row);
+        }
 
-        logBody = new FrameLayout(this);
-        logBody.setPadding(dp(14), 0, dp(14), dp(14));
-        logBody.setVisibility(View.GONE);
+        card.addView(spacer(4));
 
-        FrameLayout panel = new FrameLayout(this);
-        panel.setBackgroundResource(R.drawable.ui_log_panel);
+        // 未授权时的琥珀提示条 + 去授权按钮（默认隐藏）
+        guideBanner = new LinearLayout(this);
+        guideBanner.setOrientation(LinearLayout.VERTICAL);
+        guideBanner.setPadding(dp(12), dp(12), dp(12), dp(12));
+        GradientDrawable bannerBg = new GradientDrawable();
+        bannerBg.setColor(0x1AFFB020);
+        bannerBg.setCornerRadius(dp(16));
+        bannerBg.setStroke(dp(1), 0x33FFB020);
+        guideBanner.setBackground(bannerBg);
+        bannerText = new TextView(this);
+        bannerText.setTextColor(colorAmber);
+        bannerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        bannerText.setLineSpacing(0f, 1.5f);
+        guideBanner.addView(bannerText);
+        guideBanner.addView(spacer(8));
+        TextView grant = new TextView(this);
+        grant.setText(R.string.grant_shizuku);
+        grant.setTextColor(colorAmber);
+        grant.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        grant.setGravity(Gravity.CENTER);
+        grant.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable grantBg = new GradientDrawable();
+        grantBg.setColor(0x26FFB020);
+        grantBg.setCornerRadius(dp(999));
+        grant.setBackground(grantBg);
+        grant.setOnClickListener(v -> showShizuku());
+        guideBanner.addView(grant);
+        guideBanner.setVisibility(View.GONE);
+        card.addView(guideBanner);
 
-        logText = new TextView(this);
-        logText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        logText.setTypeface(Typeface.MONOSPACE);
-        logText.setTextColor(cLogText);
-        logText.setTextIsSelectable(true);
-        logText.setLineSpacing(0f, 1.4f);
-        logText.setPadding(dp(12), dp(10), dp(12), dp(10));
-
-        logScroll = new ScrollView(this);
-        logScroll.setVerticalScrollBarEnabled(true);
-        logScroll.addView(logText);
-        // 日志区嵌在页面 ScrollView 里：手势交给内层，否则外层会把滚动抢走
-        logScroll.setOnTouchListener((v, e) -> {
-            v.getParent().requestDisallowInterceptTouchEvent(true);
-            return false;
-        });
-        panel.addView(logScroll, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        logScroll.setOnScrollChangeListener((v, sx, sy, osx, osy) -> {
-            if (backToBottomBtn == null) {
-                return;
-            }
-            int diff = (logText.getHeight() - logScroll.getHeight() - sy);
-            autoScroll = diff <= dp(40);
-            backToBottomBtn.setVisibility(autoScroll ? View.GONE : View.VISIBLE);
-        });
-
-        backToBottomBtn = new TextView(this);
-        backToBottomBtn.setText(R.string.log_back_bottom);
-        backToBottomBtn.setTextColor(cOnAccent);
-        backToBottomBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        backToBottomBtn.setGravity(Gravity.CENTER);
-        backToBottomBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
-        GradientDrawable fb = new GradientDrawable();
-        fb.setColor(cAccent);
-        fb.setCornerRadius(dp(999));
-        backToBottomBtn.setBackground(fb);
-        backToBottomBtn.setOnClickListener(v -> scrollToBottom());
-        backToBottomBtn.setVisibility(View.GONE);
-        FrameLayout.LayoutParams fbLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        fbLp.bottomMargin = dp(10);
-        panel.addView(backToBottomBtn, fbLp);
-
-        logBody.addView(panel, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(236)));
-        card.addView(logBody);
         return card;
     }
 
-    private TextView logAction(int textRes, View.OnClickListener click) {
+    private LinearLayout buildActionsCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setBackgroundResource(R.drawable.bg_glass_card);
+
+        // 主路径：一次跑完 提权 + KernelSU（fake cred 那条本来就自带 rootd）
+        actionOneTapBtn = actionButton(R.string.action_ksu, true, v -> confirmOneTap());
+        card.addView(actionOneTapBtn);
+        actionOneTapHint = actionHint(R.string.action_ksu);
+        card.addView(actionOneTapHint);
+        card.addView(spacer(10));
+
+        // 备选：只要一个 uid=0 的 shell，不碰 KernelSU（调试/排障用）
+        actionShellOnlyBtn = secondaryButton(R.string.action_root, v -> confirmShellOnly());
+        card.addView(actionShellOnlyBtn);
+        actionShellOnlyHint = actionHint(R.string.action_root);
+        card.addView(actionShellOnlyHint);
+        card.addView(spacer(12));
+
+        // 停止
+        actionStopBtn = actionButton(R.string.action_stop, false, v -> stopRoot());
+        card.addView(actionStopBtn);
+        card.addView(spacer(4));
+
+        // 常驻风险提示
+        TextView risk = new TextView(this);
+        risk.setText(R.string.risk_hint);
+        risk.setTextColor(colorTextWeak);
+        risk.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        risk.setLineSpacing(0f, 1.5f);
+        card.addView(risk);
+
+        return card;
+    }
+
+    private TextView actionButton(int textRes, boolean primary, View.OnClickListener click) {
         TextView view = new TextView(this);
         view.setText(textRes);
-        view.setTextColor(cTextSecondary);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        view.setTextColor(primary ? colorBg : 0xFFFFFFFF);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         view.setGravity(Gravity.CENTER);
-        view.setPadding(dp(8), dp(6), dp(8), dp(6));
-        view.setBackgroundResource(R.drawable.ui_btn_quiet);
+        view.setPadding(dp(16), dp(14), dp(16), dp(14));
+        view.setMinimumHeight(dp(48));
+        view.setBackgroundResource(primary
+                ? R.drawable.bg_primary_btn_selector : R.drawable.bg_danger_btn);
         view.setOnClickListener(click);
         return view;
     }
 
-    private void toggleLog() {
-        boolean show = logBody.getVisibility() != View.VISIBLE;
-        logBody.setVisibility(show ? View.VISIBLE : View.GONE);
-        logToggle.setText(show ? R.string.log_collapse : R.string.log_expand);
-        logChevron.setRotation(show ? 270f : 90f);
-        if (show && autoScroll) {
-            scrollToBottom();
-        }
-    }
-
-    private void scrollToBottom() {
-        logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
-        autoScroll = true;
-        backToBottomBtn.setVisibility(View.GONE);
-    }
-
-    private View buildBottomBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.VERTICAL);
-        bar.setBackgroundColor(color(R.color.surface));
-        bar.addView(hLine(0, 0));
-
-        LinearLayout secondary = new LinearLayout(this);
-        secondary.setOrientation(LinearLayout.HORIZONTAL);
-        secondary.setPadding(dp(12), dp(2), dp(12), 0);
-
-        secImport = secondaryAction(R.string.sec_import, v -> {
-            if (!running) {
-                pickConf();
-            }
-        });
-        secPick = secondaryAction(R.string.sec_pick, v -> {
-            if (!running) {
-                pickImage();
-            }
-        });
-        secSettings = secondaryAction(R.string.sec_settings, v -> {
-            if (!running) {
-                showSettings();
-            }
-        });
-        secExport = secondaryAction(R.string.sec_export, v -> exportLog());
-
-        secondary.addView(secImport, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        secondary.addView(secPick, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        secondary.addView(secSettings, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        secondary.addView(secExport, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        bar.addView(secondary);
-
-        primaryHint = new TextView(this);
-        primaryHint.setTextColor(cTextTertiary);
-        primaryHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        primaryHint.setGravity(Gravity.CENTER);
-        primaryHint.setPadding(0, dp(2), 0, dp(2));
-        primaryHint.setVisibility(View.GONE);
-        primaryHint.setOnClickListener(v -> {
-            if (running) {
-                return;
-            }
-            if (adbMode()) {
-                showSettings();
-            } else {
-                showShizuku();
-            }
-        });
-        bar.addView(primaryHint);
-
-        primaryBtn = new TextView(this);
-        primaryBtn.setText(R.string.action_start);
-        primaryBtn.setTextColor(cOnAccent);
-        primaryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        primaryBtn.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        primaryBtn.setGravity(Gravity.CENTER);
-        primaryBtn.setBackgroundResource(R.drawable.ui_btn_primary);
-        primaryBtn.setOnClickListener(v -> {
-            if (running) {
-                abortRun();
-            } else if (adbMode()) {
-                confirmAdbRun();
-            } else {
-                confirmOneTap();
-            }
-        });
-        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
-        pLp.leftMargin = dp(16);
-        pLp.rightMargin = dp(16);
-        pLp.topMargin = dp(2);
-        pLp.bottomMargin = dp(12);
-        bar.addView(primaryBtn, pLp);
-        return bar;
-    }
-
-    private TextView secondaryAction(int textRes, View.OnClickListener click) {
+    /** 次级按钮：玻璃胶囊底，字号小一号，用来放"备选路径"。 */
+    private TextView secondaryButton(int textRes, View.OnClickListener click) {
         TextView view = new TextView(this);
         view.setText(textRes);
-        view.setTextColor(cTextSecondary);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        view.setTextColor(colorTextPrimary);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         view.setGravity(Gravity.CENTER);
-        view.setBackgroundResource(R.drawable.ui_btn_quiet);
+        view.setPadding(dp(16), dp(12), dp(16), dp(12));
+        view.setMinimumHeight(dp(48));
+        view.setBackgroundResource(R.drawable.bg_glass_pill_selector);
         view.setOnClickListener(click);
+        return view;
+    }
+
+    private TextView actionHint(int textRes) {
+        TextView view = new TextView(this);
+        view.setText(textRes);
+        view.setTextColor(colorTextWeak);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        view.setLineSpacing(0f, 1.5f);
+        view.setPadding(0, dp(4), 0, 0);
         return view;
     }
 
     private LinearLayout buildAdbCard() {
-        LinearLayout card = card();
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setBackgroundResource(R.drawable.bg_glass_card);
 
         TextView title = new TextView(this);
-        title.setText(R.string.adb_title);
-        title.setTextColor(cTextPrimary);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setText("ADB 直连");
+        title.setTextColor(colorTextPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         card.addView(title);
+        card.addView(spacer(6));
 
         TextView hint = new TextView(this);
-        hint.setText(R.string.adb_hint);
-        hint.setTextColor(cTextTertiary);
+        hint.setText("不装 Shizuku。开发者选项 → 无线调试 →「使用配对码配对设备」，"
+                + "点下面的按钮后从通知栏输入 6 位配对码（和 Shizuku 一样），"
+                + "配对和连接都在后台完成。");
+        hint.setTextColor(colorTextWeak);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        hint.setLineSpacing(0f, 1.4f);
-        hint.setPadding(0, dp(4), 0, 0);
+        hint.setLineSpacing(0f, 1.5f);
         card.addView(hint);
+        card.addView(spacer(10));
 
         adbStatus = new TextView(this);
-        adbStatus.setTextColor(cTextSecondary);
+        adbStatus.setTextColor(colorTextSecondary);
         adbStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         adbStatus.setText("未连接");
-        adbStatus.setPadding(0, dp(10), 0, dp(8));
         card.addView(adbStatus);
+        card.addView(spacer(10));
 
-        TextView pair = new TextView(this);
-        pair.setText(R.string.adb_pair);
-        pair.setTextColor(cTextPrimary);
-        pair.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        pair.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        pair.setGravity(Gravity.CENTER);
-        pair.setBackgroundResource(R.drawable.ui_btn_secondary);
-        pair.setOnClickListener(v -> startAdbPairing());
-        card.addView(pair, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        card.addView(actionButton(R.string.adb_pair, true, v -> startAdbPairing()));
+        card.addView(spacer(10));
+        card.addView(secondaryButton(R.string.adb_run, v -> confirmAdbRun()));
+        card.addView(spacer(4));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(8), 0, 0);
-        row.addView(pill(R.string.adb_su, v -> new Thread(() -> {
+        row.addView(toolPill(R.string.adb_su, v -> new Thread(() -> {
             String r = AdbFlow.suCheck(this);
             addLog("[adb] su -c id → " + r);
-        }).start()), new LinearLayout.LayoutParams(0, dp(40), 1f));
-        row.addView(pill(R.string.adb_drop, v -> new Thread(() -> {
+        }).start()), rowParams());
+        row.addView(spacerX(8));
+        row.addView(toolPill(R.string.adb_drop, v -> new Thread(() -> {
             try {
                 AdbLink.get(this).drop();
                 addLog("[adb] 已断开");
@@ -746,47 +538,39 @@ public class MainActivity extends Activity {
                 addLog("[adb] 断开失败：" + t);
             }
             refreshAdbStatus();
-        }).start()), new LinearLayout.LayoutParams(0, dp(40), 1f));
-        row.addView(pill(R.string.adb_manual, v -> showAdbPairDialog()),
-                new LinearLayout.LayoutParams(0, dp(40), 1f));
+        }).start()), rowParams());
         card.addView(row);
-        return card;
-    }
 
-    private TextView pill(int textRes, View.OnClickListener click) {
-        TextView view = new TextView(this);
-        view.setText(textRes);
-        view.setTextColor(cTextSecondary);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        view.setGravity(Gravity.CENTER);
-        view.setBackgroundResource(R.drawable.ui_btn_quiet);
-        view.setOnClickListener(click);
-        return view;
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.addView(toolPill(R.string.adb_manual, v -> showAdbPairDialog()), rowParams());
+        card.addView(row2);
+
+        return card;
     }
 
     private LinearLayout buildDetailsCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.ui_card);
+        card.setBackgroundResource(R.drawable.bg_glass_card);
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(16), dp(12), dp(16), dp(12));
+        header.setPadding(dp(16), dp(14), dp(16), dp(14));
         header.setMinimumHeight(dp(48));
 
         TextView title = new TextView(this);
         title.setText(R.string.detail_title);
-        title.setTextColor(cTextPrimary);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setTextColor(colorTextPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setLineSpacing(0f, 1.3f);
         header.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         detailChevron = new TextView(this);
-        detailChevron.setCompoundDrawablesWithIntrinsicBounds(0, 0,
-                R.drawable.ic_chevron_down, 0);
-        detailChevron.setRotation(90f);
+        detailChevron.setCompoundDrawablesWithIntrinsicBounds(0, 0, R.drawable.ic_chevron_down, 0);
         header.addView(detailChevron);
 
         header.setOnClickListener(v -> toggleDetails());
@@ -804,17 +588,27 @@ public class MainActivity extends Activity {
         detailSelinux = addRow(detailBody, R.string.detail_selinux, "-");
         detailSeccomp = addRow(detailBody, R.string.detail_seccomp, "-");
         detailRootState = addRow(detailBody, R.string.detail_root, "-");
-
         detailMgr = addRow(detailBody, R.string.detail_manager, "-");
+        detailMgr.setText(describeManager());
+        if (detailVivo != null) {
+            detailVivo.setText(describeVivo());
+        }
         ((View) detailMgr.getParent()).setOnClickListener(v -> showManagerPicker());
 
         detailVivo = addRow(detailBody, R.string.detail_vivo, "-");
+        detailVivo.setText(describeVivo());
         ((View) detailVivo.getParent()).setOnClickListener(v -> showVivoPicker());
 
         detailLink = addRow(detailBody, R.string.detail_link, "-");
+        detailLink.setText(adbMode() ? "ADB 直连 · 点此更改" : "Shizuku · 点此更改");
         ((View) detailLink.getParent()).setOnClickListener(v -> showLinkPicker());
 
+        detailTemp = addRow(detailBody, R.string.detail_temp, "点此清理");
+        ((View) detailTemp.getParent()).setOnClickListener(v -> cleanupTemp());
+
         card.addView(detailBody);
+
+        // 默认折叠
         detailBody.setVisibility(View.GONE);
         return card;
     }
@@ -822,41 +616,199 @@ public class MainActivity extends Activity {
     private void toggleDetails() {
         boolean visible = detailBody.getVisibility() == View.VISIBLE;
         detailBody.setVisibility(visible ? View.GONE : View.VISIBLE);
-        detailChevron.setRotation(visible ? 90f : 270f);
+        detailChevron.setRotation(visible ? 0f : 180f);
     }
 
-    private TextView addRow(LinearLayout parent, int labelRes, String value) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(6), 0, dp(6));
+    private LinearLayout buildToolsCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setBackgroundResource(R.drawable.bg_glass_card);
 
-        TextView name = new TextView(this);
-        name.setText(labelRes);
-        name.setTextColor(cTextTertiary);
-        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        row.addView(name, new LinearLayout.LayoutParams(dp(76),
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 配置类
+        card.addView(toolGroupTitle(R.string.tool_config));
+        LinearLayout cfg = new LinearLayout(this);
+        cfg.setOrientation(LinearLayout.HORIZONTAL);
+        cfg.addView(toolPill(R.string.tool_import, v -> pickConf()), rowParams());
+        cfg.addView(spacerX(8));
+        cfg.addView(toolPill(R.string.tool_derive, v -> pickImage()), rowParams());
+        card.addView(cfg);
+        LinearLayout cfg2 = new LinearLayout(this);
+        cfg2.setOrientation(LinearLayout.HORIZONTAL);
+        cfg2.addView(toolPill(R.string.tool_derive_ota, v -> promptOtaUrl()), rowParams());
+        card.addView(spacer(8));
+        card.addView(cfg2);
+        card.addView(spacer(12));
 
-        TextView val = new TextView(this);
-        val.setText(value);
-        val.setTextColor(cTextSecondary);
-        val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        val.setLineSpacing(0f, 1.35f);
-        row.addView(val, new LinearLayout.LayoutParams(0,
+        // 诊断类
+        card.addView(toolGroupTitle(R.string.tool_diagnose));
+        LinearLayout diag = new LinearLayout(this);
+        diag.setOrientation(LinearLayout.HORIZONTAL);
+        diag.addView(toolPill(R.string.tool_prepare, v -> prepare()), rowParams());
+        diag.addView(spacerX(8));
+        diag.addView(toolPill(R.string.tool_diag, v -> run("ids", "ids")), rowParams());
+        diag.addView(spacerX(8));
+        diag.addView(toolPill(R.string.tool_selfcheck, v -> selfCheck()), rowParams());
+        card.addView(diag);
+        card.addView(spacer(12));
+
+        // 日志类
+        card.addView(toolGroupTitle(R.string.tool_log));
+        LinearLayout lg = new LinearLayout(this);
+        lg.setOrientation(LinearLayout.HORIZONTAL);
+        lg.addView(toolPill(R.string.tool_lastlog, v -> showLastRun()), rowParams());
+        lg.addView(spacerX(8));
+        lg.addView(toolPill(R.string.tool_rootcmd, v -> rootdPrompt()), rowParams());
+        lg.addView(spacerX(8));
+        lg.addView(toolPill(R.string.tool_shizuku, v -> showShizuku()), rowParams());
+        card.addView(lg);
+
+        return card;
+    }
+
+    private TextView toolGroupTitle(int textRes) {
+        TextView view = new TextView(this);
+        view.setText(textRes);
+        view.setTextColor(colorTextWeak);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        view.setLineSpacing(0f, 1.3f);
+        view.setPadding(0, 0, 0, dp(8));
+        return view;
+    }
+
+    private TextView toolPill(int textRes, View.OnClickListener click) {
+        TextView view = new TextView(this);
+        view.setText(textRes);
+        view.setTextColor(colorTextSecondary);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(8), dp(12), dp(8), dp(12));
+        view.setMinimumHeight(dp(48));
+        view.setBackgroundResource(R.drawable.bg_glass_pill_selector);
+        view.setOnClickListener(click);
+        return view;
+    }
+
+    private View spacerX(int heightDp) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(heightDp), 1));
+        return v;
+    }
+
+    private LinearLayout buildLog() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        page.setPadding(dp(20), dp(12), dp(20), dp(12));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText(R.string.title_log);
+        title.setTextColor(colorTextPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setLineSpacing(0f, 1.3f);
+        header.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(toolPill(R.string.log_export, v -> exportLog()));
+        header.addView(spacerX(8));
+        header.addView(toolPill(R.string.log_copy, v -> copyLog()));
+        header.addView(spacerX(8));
+        header.addView(toolPill(R.string.log_clear, v -> confirmClearLog()));
+        page.addView(header);
+        page.addView(spacer(12));
 
-        parent.addView(row);
-        return val;
+        logContainer = new FrameLayout(this);
+
+        logText = new TextView(this);
+        logText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        logText.setTypeface(Typeface.MONOSPACE);
+        logText.setTextColor(colorTextSecondary);
+        logText.setTextIsSelectable(true);
+        logText.setLineSpacing(0f, 1.4f);
+
+        logScroll = new ScrollView(this);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        card.setBackgroundResource(R.drawable.bg_glass_log);
+        card.addView(logText);
+        logScroll.addView(card);
+
+        logScroll.setOnScrollChangeListener((v, sx, sy, osx, osy) -> {
+            int diff = (logText.getHeight() - logScroll.getHeight() - sy);
+            autoScroll = diff <= dp(40);
+            backToBottomBtn.setVisibility(autoScroll ? View.GONE : View.VISIBLE);
+        });
+
+        logContainer.addView(logScroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 「回到底部」浮钮
+        backToBottomBtn = new TextView(this);
+        backToBottomBtn.setText(R.string.log_back_bottom);
+        backToBottomBtn.setTextColor(colorBg);
+        backToBottomBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        backToBottomBtn.setGravity(Gravity.CENTER);
+        backToBottomBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        GradientDrawable fbBg = new GradientDrawable();
+        fbBg.setColor(0xCC2FD06B);
+        fbBg.setCornerRadius(dp(999));
+        backToBottomBtn.setBackground(fbBg);
+        backToBottomBtn.setOnClickListener(v -> scrollToBottom());
+        FrameLayout.LayoutParams fbLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        fbLp.bottomMargin = dp(12);
+        backToBottomBtn.setVisibility(View.GONE);
+        logContainer.addView(backToBottomBtn, fbLp);
+
+        page.addView(logContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return page;
     }
 
-    private LinearLayout card() {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setPadding(dp(16), dp(16), dp(16), dp(16));
-        c.setBackgroundResource(R.drawable.ui_card);
-        return c;
+    private void scrollToBottom() {
+        logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+        autoScroll = true;
+        backToBottomBtn.setVisibility(View.GONE);
     }
+
+    private void confirmClearLog() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.log_clear_title)
+                .setMessage(R.string.log_clear_msg)
+                .setPositiveButton(R.string.log_clear, (d, w) -> {
+                    logText.setText("");
+                    addLog(getString(R.string.log_clear_done));
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private LinearLayout buildBottomBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(0xD9FFFFFF);   // 亮色磨砂底，深色 Tab 文字可读
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        tabHome = tab(R.string.tab_home, v -> showTab(0));
+        tabLog = tab(R.string.tab_log, v -> showTab(1));
+        bar.addView(tabHome, rowParams());
+        bar.addView(tabLog, rowParams());
+        return bar;
+    }
+
+    private void showTab(int index) {
+        homePage.setVisibility(index == 0 ? View.VISIBLE : View.GONE);
+        logPage.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
+        tabHome.setTextColor(index == 0 ? colorGreen : colorTextWeak);
+        tabLog.setTextColor(index == 1 ? colorGreen : colorTextWeak);
+    }
+
+    // ------------------------------------------------------------ widgets
 
     private int dp(int value) {
         return (int) (value * getResources().getDisplayMetrics().density);
@@ -869,583 +821,54 @@ public class MainActivity extends Activity {
         return view;
     }
 
-    private View hLine(int topMargin, int bottomMargin) {
-        View v = new View(this);
-        v.setBackgroundColor(cBorder);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
-        lp.topMargin = dp(topMargin);
-        lp.bottomMargin = dp(bottomMargin);
-        v.setLayoutParams(lp);
-        return v;
+    private LinearLayout.LayoutParams rowParams() {
+        return new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
     }
 
-    // -------------------------------------------------------- 检查点渲染
-
-    private static final class StageRow {
-        TextView dot;
-        TextView name;
-        TextView status;
-        TextView detail;
-        View line;
+    private TextView tab(int textRes, View.OnClickListener click) {
+        TextView view = new TextView(this);
+        view.setText(textRes);
+        view.setTextColor(colorTextWeak);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        view.setGravity(Gravity.CENTER);
+        view.setMinHeight(dp(48));
+        view.setOnClickListener(click);
+        return view;
     }
 
-    private void renderStages() {
-        int active = -1;
-        int done = 0;
-        for (int i = 0; i < STAGE_COUNT; i++) {
-            StageRow r = stageRows[i];
-            if (r == null) {
-                continue;
-            }
-            int st = stageState[i];
-            String dotText;
-            int fill;
-            int textColor;
-            boolean stroke;
-            switch (st) {
-                case ST_ACTIVE:
-                    fill = cAccent;
-                    textColor = cOnAccent;
-                    dotText = String.valueOf(i + 1);
-                    stroke = false;
-                    if (active < 0) {
-                        active = i;
-                    }
-                    break;
-                case ST_SUCCESS:
-                    fill = cSuccessBg;
-                    textColor = cSuccess;
-                    dotText = "✓";
-                    stroke = true;
-                    done++;
-                    break;
-                case ST_RETRY:
-                    fill = cWarnBg;
-                    textColor = cWarn;
-                    dotText = String.valueOf(i + 1);
-                    stroke = true;
-                    break;
-                case ST_FAILED:
-                    fill = cDangerBg;
-                    textColor = cDanger;
-                    dotText = "×";
-                    stroke = true;
-                    break;
-                default:
-                    fill = cSurfaceMuted;
-                    textColor = cTextTertiary;
-                    dotText = String.valueOf(i + 1);
-                    stroke = true;
-            }
+    private TextView addRow(LinearLayout parent, int labelRes, String value) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
 
-            r.dot.setText(dotText);
-            r.dot.setTextColor(textColor);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setShape(GradientDrawable.OVAL);
-            bg.setColor(fill);
-            if (stroke) {
-                bg.setStroke(Math.max(1, dp(1)), st == ST_PENDING ? cBorder : textColor);
-            }
-            r.dot.setBackground(bg);
+        TextView name = new TextView(this);
+        name.setText(labelRes);
+        name.setTextColor(colorTextWeak);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        name.setLineSpacing(0f, 1.5f);
+        row.addView(name, new LinearLayout.LayoutParams(dp(88),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            r.name.setTextColor(st == ST_PENDING ? cTextSecondary : cTextPrimary);
-            r.status.setText(statusLine(i));
-            r.status.setTextColor(stateColor(st));
+        TextView val = new TextView(this);
+        val.setText(value);
+        val.setTextColor(colorTextSecondary);
+        val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        val.setLineSpacing(0f, 1.5f);
+        row.addView(val, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            String extra = st == ST_FAILED ? stageHint[i] : stageDetail[i];
-            boolean hasExtra = extra != null && !extra.isEmpty();
-            r.detail.setText(hasExtra ? extra : "");
-            r.detail.setTextColor(st == ST_FAILED ? cDanger : cTextTertiary);
-            r.detail.setVisibility(hasExtra ? View.VISIBLE : View.GONE);
-
-            if (i == STAGE_COUNT - 1) {
-                r.line.setVisibility(View.INVISIBLE);
-            } else {
-                r.line.setVisibility(View.VISIBLE);
-                r.line.setBackgroundColor(st == ST_SUCCESS ? cSuccess : cBorder);
-            }
-        }
-
-        if (active != pulseIndex) {
-            stopPulse();
-            pulseIndex = active;
-            if (active >= 0 && running) {
-                startPulse(stageRows[active].dot);
-            }
-        }
-
-        if (stageCounter != null) {
-            stageCounter.setText(done + "/6");
-        }
-        updateChip();
-        updateConfRow();
-    }
-
-    private String statusLine(int i) {
-        switch (stageState[i]) {
-            case ST_ACTIVE:
-                return getString(R.string.st_active);
-            case ST_SUCCESS:
-                return getString(R.string.st_success);
-            case ST_RETRY:
-                return getString(R.string.st_retry) + " · "
-                        + getString(R.string.st_attempt, Math.max(2, stageAttempts[i]));
-            case ST_FAILED:
-                return getString(R.string.st_failed);
-            default:
-                return getString(R.string.st_pending);
-        }
-    }
-
-    private int stateColor(int st) {
-        switch (st) {
-            case ST_ACTIVE:
-                return cAccent;
-            case ST_SUCCESS:
-                return cSuccess;
-            case ST_RETRY:
-                return cWarn;
-            case ST_FAILED:
-                return cDanger;
-            default:
-                return cTextTertiary;
-        }
-    }
-
-    private void startPulse(View dot) {
-        dot.setAlpha(1f);
-        pulseAnim = ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.35f);
-        pulseAnim.setDuration(750);
-        pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
-        pulseAnim.setRepeatMode(ValueAnimator.REVERSE);
-        pulseAnim.start();
-    }
-
-    private void stopPulse() {
-        if (pulseAnim != null) {
-            pulseAnim.cancel();
-            pulseAnim = null;
-        }
-        for (StageRow r : stageRows) {
-            if (r != null) {
-                r.dot.setAlpha(1f);
-            }
-        }
-    }
-
-    private void updateChip() {
-        if (statusChip == null) {
-            return;
-        }
-        boolean anyFail = false;
-        boolean anyActive = false;
-        boolean allDone = true;
-        for (int i = 0; i < STAGE_COUNT; i++) {
-            if (stageState[i] == ST_FAILED) {
-                anyFail = true;
-            }
-            if (stageState[i] == ST_ACTIVE || stageState[i] == ST_RETRY) {
-                anyActive = true;
-            }
-            if (stageState[i] != ST_SUCCESS) {
-                allDone = false;
-            }
-        }
-        String text;
-        int fg;
-        int bgColor;
-        if (anyFail) {
-            text = getString(R.string.chip_failed);
-            fg = cDanger;
-            bgColor = cDangerBg;
-        } else if (!running && (allDone || stageState[4] == ST_SUCCESS)) {
-            // cred 写入拿到 uid=0 即视为本轮成功；shell-only 不会有第 ⑥ 步
-            text = getString(R.string.chip_success);
-            fg = cSuccess;
-            bgColor = cSuccessBg;
-        } else if (anyActive || running) {
-            text = getString(R.string.chip_running);
-            fg = cAccent;
-            bgColor = cAccentSoft;
-        } else if (stageState[0] == ST_SUCCESS) {
-            text = getString(R.string.chip_conf_ready);
-            fg = cSuccess;
-            bgColor = cSuccessBg;
-        } else {
-            text = getString(R.string.chip_pending);
-            fg = cTextSecondary;
-            bgColor = cSurfaceMuted;
-        }
-        statusChip.setText(text);
-        statusChip.setTextColor(fg);
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(bgColor);
-        g.setCornerRadius(dp(999));
-        statusChip.setBackground(g);
-    }
-
-    private void updateConfRow() {
-        if (devConf == null) {
-            return;
-        }
-        if (stageState[0] == ST_SUCCESS) {
-            String detail = stageDetail[0];
-            devConf.setText(getString(R.string.conf_ok)
-                    + (detail == null || detail.isEmpty() ? "" : " · " + detail));
-            devConf.setTextColor(cSuccess);
-        } else if (stageState[0] == ST_FAILED) {
-            devConf.setText(R.string.conf_bad);
-            devConf.setTextColor(cDanger);
-        } else {
-            devConf.setText(R.string.conf_pending);
-            devConf.setTextColor(cTextTertiary);
-        }
-    }
-
-    // ---------------------------------------------------------- 日志解析
-
-    private String kernelRelease() {
-        return System.getProperty("os.version", "?");
-    }
-
-    private void trackLog(String text) {
-        if (text == null || text.isEmpty()) {
-            return;
-        }
-        for (String raw : text.split("\n")) {
-            String line = raw.trim();
-            if (!line.isEmpty()) {
-                handleLine(line);
-            }
-        }
-    }
-
-    /** 只做判读，不改流程。所有关键字来自 timer 的原生输出。 */
-    private void handleLine(String l) {
-        // ① conf 校验：install 结果 / 导入回显 / ADB 选 conf
-        if (l.contains("conf=none")) {
-            fail(0, getString(R.string.hint_conf_missing));
-            return;
-        }
-        Matcher cm = P_CONF_INSTALL.matcher(l);
-        if (cm.find()) {
-            String conf = cm.group(2);
-            // install() 只在 release 与 uname -r 逐字相同时才会给出 conf，
-            // 所以拿到 conf 就代表校验已通过；不匹配只有 conf=none 一种。
-            if (!conf.toLowerCase(Locale.US).startsWith("none")) {
-                succeed(0, "conf=" + describeConf(conf));
-            }
-            return;
-        }
-        if (l.startsWith("[adb] release=")) {
-            stageDetail[0] = "release="
-                    + l.substring("[adb] release=".length()).trim();
-            return;
-        }
-        if (l.startsWith("[adb] conf=")) {
-            String v = l.substring("[adb] conf=".length());
-            int cut = v.indexOf('（');
-            if (cut > 0) {
-                v = v.substring(0, cut);
-            }
-            int slash = v.lastIndexOf('/');
-            String name = slash >= 0 ? v.substring(slash + 1) : v;
-            if (name.endsWith(".conf")) {
-                name = name.substring(0, name.length() - 5);
-            }
-            // ADB 侧同样按设备 uname -r 选 conf，能选中就是匹配
-            succeed(0, "conf=" + shortConf(name + ".conf"));
-            return;
-        }
-        Matcher im = P_CONF_IMPORT.matcher(l);
-        if (im.find()) {
-            lastConfRelease = im.group(1);
-            if (stageState[0] != ST_SUCCESS && stageState[0] != ST_FAILED) {
-                stageDetail[0] = "最近导入 release=" + lastConfRelease;
-            }
-            return;
-        }
-        // importConf 自己按 uname -r 比对，结论就在这两句里
-        if (l.contains("会自动用于准备")) {
-            String rel = lastConfRelease == null ? "conf" : lastConfRelease;
-            succeed(0, "导入 · " + shortConf(rel + ".conf"));
-            return;
-        }
-        if (l.contains("不匹配，不会被使用")) {
-            fail(0, getString(R.string.hint_conf_mismatch, kernelRelease(),
-                    lastConfRelease == null ? "?" : lastConfRelease));
-            return;
-        }
-
-        // ② 环境探测
-        if (l.contains("[ids] page_alloc=")) {
-            succeed(1, "page_alloc 已定位");
-            return;
-        }
-        if (l.contains("[+] pid=")) {
-            Matcher m = P_PID.matcher(l);
-            succeed(1, m.find() ? "pid=" + m.group(1) : "进程已启动");
-            return;
-        }
-
-        // ③ base 校准：count(bestc) >= 4 才算可用，否则 timer 会自己判失败
-        if (l.contains("[base] made=")) {
-            Long count = parseLong(P_COUNT.matcher(l));
-            if (count != null && count >= 4) {
-                succeed(2, "count=" + count);
-            } else {
-                activate(2);
-                stageDetail[2] = count == null ? "正在选择最佳页"
-                        : "count=" + count + "（偏低，继续）";
-            }
-        } else if (l.contains("[base]") && l.contains("count=")) {
-            Long count = parseLong(P_COUNT.matcher(l));
-            if (count != null && count >= 4) {
-                succeed(2, "count=" + count);
-            }
-        }
-
-        // ④ slide 校准
-        if (l.contains("(slide calibration)")) {
-            activate(3);
-            stageDetail[3] = "probe 写入中";
-        }
-        if (l.contains("slide=0x")) {
-            Matcher m = P_SLIDE.matcher(l);
-            if (m.find()) {
-                String hex = m.group(1);
-                if (hex.equalsIgnoreCase("0x0")) {
-                    stageDetail[3] = "slide 尚未确定";
-                } else {
-                    succeed(3, "slide=" + hex);
-                }
-            }
-        }
-
-        // ⑤ cred 写入
-        if (l.contains("[+] stage fake_cred") || l.contains("[+] fake cred A=")) {
-            activate(4);
-        }
-        if (l.contains("cred writes landed")) {
-            activate(4);
-            stageDetail[4] = "cred 已写入，等待子进程回报";
-        }
-        if (l.contains("child report uid=")) {
-            Matcher m = P_UID.matcher(l);
-            succeed(4, m.find() ? "uid=" + m.group(1) : "uid=0");
-        }
-
-        // ⑥ rootd + KSU
-        if (l.contains("[rootd] listening")) {
-            activate(5);
-            stageDetail[5] = "rootd 已监听";
-        }
-        if (l.contains("[ksu] try: late-load")) {
-            activate(5);
-            stageDetail[5] = "late-load 进行中";
-        }
-        Matcher rc = P_RC.matcher(l);
-        if (rc.find()) {
-            int code = 0;
-            try {
-                code = Integer.parseInt(rc.group(1));
-            } catch (Throwable ignored) {
-            }
-            if (code == 0) {
-                succeed(5, "KSU 已加载 (rc=0)");
-            } else {
-                fail(5, "ksu rc=" + code + "，建议重启后重试");
-            }
-            return;
-        }
-        if (l.contains("KSU_LOADED")) {
-            succeed(5, "KSU 已加载");
-            return;
-        }
-
-        // 失败行（parking without reap / child exit status=0 是正常收尾，不在这里）
-        if (l.startsWith("[-] stage")) {
-            fail(stageFromLine(l), null);
-            return;
-        }
-        if (l.contains("exhausted retries")) {
-            int i = activeIndex();
-            fail(i >= 0 ? i : 4, null);
-            return;
-        }
-        if (l.contains("base calibration failed")) {
-            fail(2, null);
-            return;
-        }
-        if (l.contains("cred leak failed")) {
-            fail(4, null);
-            return;
-        }
-        if (l.contains("selinux write failed")) {
-            fail(4, getString(R.string.hint_selinux));
-            return;
-        }
-        if (l.contains("plant1 no zombie")) {
-            plantNoZombie++;
-            if (plantNoZombie >= 2) {
-                fail(3, getString(R.string.hint_slide));
-            }
-            return;
-        }
-
-        // 同一阶段 attempt 递增 → 重试中
-        Matcher am = P_ATTEMPT.matcher(l);
-        if (am.find() && running) {
-            int i = activeIndex();
-            if (i >= 0 && stageState[i] != ST_SUCCESS) {
-                int n = 0;
-                try {
-                    n = Integer.parseInt(am.group(1));
-                } catch (Throwable ignored) {
-                }
-                stageAttempts[i] = Math.max(stageAttempts[i], n);
-                if (n >= 2) {
-                    stageState[i] = ST_RETRY;
-                }
-                stageDetail[i] = getString(R.string.st_attempt, Math.max(1, n));
-            }
-        }
-    }
-
-    private String shortConf(String conf) {
-        if (conf == null) {
-            return "";
-        }
-        int slash = conf.lastIndexOf('/');
-        String name = slash >= 0 ? conf.substring(slash + 1) : conf;
-        return name.length() > 34 ? name.substring(0, 31) + "…" : name;
-    }
-
-    private Long parseLong(Matcher m) {
-        if (!m.find()) {
-            return null;
-        }
-        try {
-            return Long.parseLong(m.group(1));
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    /** 内置还是导入的 conf，配上文件名，避免只看到一长串 release。 */
-    private String describeConf(String conf) {
-        if (conf == null) {
-            return "";
-        }
-        String kind = conf.contains("assets/conf") ? "内置" : "导入";
-        String name = shortConf(conf);
-        if (name.endsWith(".conf")) {
-            name = name.substring(0, name.length() - 5);
-        }
-        return kind + " · " + name;
-    }
-
-    /** 从 "[-] stage <name> ..." 里认出属于哪个检查点。 */
-    private int stageFromLine(String l) {
-        if (l.contains("slide") || l.contains("plant")) {
-            return 3;
-        }
-        if (l.contains("base")) {
-            return 2;
-        }
-        if (l.contains("fake") || l.contains("cred") || l.contains("probe")
-                || l.contains("cap") || l.contains("selinux") || l.contains("modules")
-                || l.contains("panic") || l.contains("vivo")) {
-            return 4;
-        }
-        if (l.contains("rootd") || l.contains("ksu")) {
-            return 5;
-        }
-        if (l.contains("pid") || l.contains("ids") || l.contains("page")) {
-            return 1;
-        }
-        return 0;
-    }
-
-    private int activeIndex() {
-        for (int i = 0; i < STAGE_COUNT; i++) {
-            if (stageState[i] == ST_ACTIVE || stageState[i] == ST_RETRY) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private void activate(int i) {
-        if (i < 0 || i >= STAGE_COUNT) {
-            return;
-        }
-        if (stageState[i] == ST_PENDING) {
-            stageState[i] = ST_ACTIVE;
-        }
-    }
-
-    private void succeed(int i, String detail) {
-        if (i < 0 || i >= STAGE_COUNT) {
-            return;
-        }
-        stageState[i] = ST_SUCCESS;
-        stageHint[i] = "";
-        if (detail != null && !detail.isEmpty()) {
-            stageDetail[i] = detail;
-        }
-        if (running && i + 1 < STAGE_COUNT) {
-            boolean laterActive = false;
-            for (int j = i + 1; j < STAGE_COUNT; j++) {
-                if (stageState[j] == ST_ACTIVE || stageState[j] == ST_RETRY) {
-                    laterActive = true;
-                    break;
-                }
-            }
-            if (!laterActive && stageState[i + 1] == ST_PENDING) {
-                stageState[i + 1] = ST_ACTIVE;
-            }
-        }
-    }
-
-    private void fail(int i, String hint) {
-        if (i < 0 || i >= STAGE_COUNT || stageState[i] == ST_SUCCESS) {
-            return;
-        }
-        stageState[i] = ST_FAILED;
-        stageHint[i] = (hint == null || hint.isEmpty()) ? defaultHint(i) : hint;
-    }
-
-    private String defaultHint(int i) {
-        switch (i) {
-            case 0:
-                return getString(R.string.hint_conf_missing);
-            case 1:
-                return getString(R.string.hint_env);
-            case 2:
-                return getString(R.string.hint_base);
-            case 3:
-                return getString(R.string.hint_slide);
-            case 4:
-                return getString(R.string.hint_cred);
-            default:
-                return getString(R.string.hint_ksu);
-        }
+        parent.addView(row);
+        return val;
     }
 
     // ------------------------------------------------------------- state
 
     private void refreshDetails() {
-        if (detailModel != null) {
-            detailModel.setText(Build.MODEL + " / " + Build.PRODUCT);
-        }
-        if (detailKernel != null) {
-            detailKernel.setText(System.getProperty("os.version", "?"));
-        }
-        if (detailKernelVer != null) {
-            detailKernelVer.setText(Build.VERSION.RELEASE);
-        }
+        detailModel.setText(Build.MODEL + " / " + Build.PRODUCT);
+        detailKernel.setText(System.getProperty("os.version", "?"));
+        detailKernelVer.setText(Build.VERSION.RELEASE);
         if (service != null) {
             new Thread(() -> {
                 try {
@@ -1517,117 +940,133 @@ public class MainActivity extends Activity {
         boolean shizuku = safePing();
         boolean authorized = shizuku && safePermission() == 0;
 
-        if (detailKsud != null) {
-            detailKsud.setText("not loaded".equals(ksud) ? "未加载"
-                    : ("missing".equals(ksud) ? "缺失" : ksud));
-            detailKsu.setText("active".equals(ksu) ? "越狱模式（u:r:ksu:s0）" : "未启用");
-            detailMgr.setText(describeManager());
+        detailKsud.setText("not loaded".equals(ksud) ? "未加载"
+                : ("missing".equals(ksud) ? "缺失" : ksud));
+        detailKsu.setText("active".equals(ksu) ? "越狱模式（u:r:ksu:s0）" : "未启用");
+        detailMgr.setText(describeManager());
+        if (detailVivo != null) {
             detailVivo.setText(describeVivo());
-            detailSelinux.setText(selinux);
-            detailSeccomp.setText(seccomp);
-            detailRootState.setText(rootOpen ? "uid=0 · 本次开机有效" : "未获取");
         }
-        if (devModel != null) {
-            devModel.setText(Build.MODEL);
-        }
-        if (devKernel != null) {
-            devKernel.setText(kernelRelease());
-        }
+        detailSelinux.setText(selinux);
+        detailSeccomp.setText(seccomp);
+        detailRootState.setText(rootOpen ? "uid=0 · 本次开机有效" : "未获取");
 
+        // ---- A 状态总览 ----
+        String summary = "内核 " + System.getProperty("os.version", "?")
+                + " · " + Build.MODEL;
         boolean adb = adbMode();
         if (detailLink != null) {
             detailLink.setText(adb ? "ADB 直连 · 点此更改" : "Shizuku · 点此更改");
         }
-        if (statusTitle != null) {
-            if (adb) {
-                statusTitle.setText(adbReadyCache ? "ADB 已连接" : "ADB 未连接");
-                statusTitle.setTextColor(adbReadyCache ? cSuccess : cTextSecondary);
-                statusSubtitle.setText(adbReadyCache
-                        ? "shell 可用 · 无需 Shizuku"
-                        : "开发者选项 → 无线调试 → 配对");
-            } else if ("active".equals(ksu)) {
-                statusTitle.setText(R.string.status_rooted);
-                statusTitle.setTextColor(cSuccess);
-                statusSubtitle.setText("KernelSU 已加载 · su 为 u:r:ksu:s0 · 本次开机有效");
-            } else if (rootOpen) {
-                statusTitle.setText(R.string.status_rooted);
-                statusTitle.setTextColor(cSuccess);
-                statusSubtitle.setText("uid=0 · u:r:shell:s0 · 重启后失效");
-            } else if (shizuku && bound) {
-                statusTitle.setText(R.string.status_ready);
-                statusTitle.setTextColor(cSuccess);
-                statusSubtitle.setText("Shizuku 已连接 · 尚未提权");
-            } else if (shizuku) {
-                statusTitle.setText(R.string.status_connecting);
-                statusTitle.setTextColor(cWarn);
-                statusSubtitle.setText(authorized
-                        ? "Shizuku 运行中 · 正在连接…"
-                        : "Shizuku 运行中 · 需要授权");
+        if (adb) {
+            statusTitle.setText(adbReadyCache ? "ADB 已连接" : "ADB 未连接");
+            statusTitle.setTextColor(adbReadyCache ? colorGreen : colorTextSecondary);
+            statusSubtitle.setText(adbReadyCache
+                    ? "shell 可用 · 无需 Shizuku"
+                    : "开发者选项 → 无线调试 → 配对");
+        } else if ("active".equals(ksu)) {
+            statusTitle.setText(R.string.status_rooted);
+            statusTitle.setTextColor(colorGreen);
+            statusSubtitle.setText("KernelSU 已加载 · su 为 u:r:ksu:s0");
+            summary += " · root 已获取 · 本次开机有效";
+        } else if (rootOpen) {
+            statusTitle.setText(R.string.status_rooted);
+            statusTitle.setTextColor(colorGreen);
+            statusSubtitle.setText("uid=0 · u:r:shell:s0 · 重启后失效");
+            summary += " · root 已获取 · 本次开机有效";
+        } else if (shizuku && bound) {
+            statusTitle.setText(R.string.status_ready);
+            statusTitle.setTextColor(colorGreen);
+            statusSubtitle.setText("Shizuku 已连接 · 尚未提权");
+        } else if (shizuku) {
+            statusTitle.setText(R.string.status_connected);
+            statusTitle.setTextColor(colorAmber);
+            statusSubtitle.setText(authorized
+                    ? "Shizuku is running · connecting..."
+                    : "Shizuku is running · grant permission");
+        } else {
+            statusTitle.setText(R.string.status_disconnected);
+            statusTitle.setTextColor(colorTextSecondary);
+            statusSubtitle.setText("Start Shizuku first");
+        }
+        statusSummary.setText(summary);
+
+        // ---- B 引导 4 步进度 ----
+        updateSteps(authorized, bound, rootOpen);
+
+        // ---- C 主操作区 ----
+        updateActions(authorized, bound, rootOpen);
+    }
+
+    /** 3 步进度：Shizuku → 准备 → root + KernelSU。 */
+    private void updateSteps(boolean authorized, boolean bound, boolean rooted) {
+        // 状态位：第 0 步 = Shizuku 已授权；第 1 步 = 已连接(bound)；
+        // 第 2 步 = 已拿到 root（KSU 那条一次跑完，不再单列诊断步）。
+        boolean[] done = {
+                authorized,
+                bound,
+                rooted
+        };
+        // 当前高亮：第一个未完成的步骤
+        int current = -1;
+        for (int i = 0; i < done.length; i++) {
+            if (!done[i]) {
+                current = i;
+                break;
+            }
+        }
+        for (int i = 0; i < stepDots.length; i++) {
+            if (done[i]) {
+                stepDots[i].setText("✓");
+                stepDots[i].setTextColor(colorGreen);
+                stepLabels[i].setTextColor(colorTextSecondary);
+            } else if (i == current) {
+                stepDots[i].setText("•");
+                stepDots[i].setTextColor(colorAmber);
+                stepLabels[i].setTextColor(colorTextPrimary);
             } else {
-                statusTitle.setText(R.string.status_disconnected);
-                statusTitle.setTextColor(cTextSecondary);
-                statusSubtitle.setText("请先启动 Shizuku，或在设置里切换 ADB 直连");
+                stepDots[i].setText("•");
+                stepDots[i].setTextColor(colorTextWeak);
+                stepLabels[i].setTextColor(colorTextWeak);
             }
         }
 
-        updateConfRow();
-        updateActions(authorized, bound, rootOpen);
-        updateChip();
+        // 未授权 → 显示琥珀提示条
+        if (!authorized) {
+            guideBanner.setVisibility(View.VISIBLE);
+            bannerText.setText(safePing()
+                    ? "Shizuku 正在运行，但尚未授权本应用"
+                    : "Shizuku 未运行，请先启动并授权");
+        } else {
+            guideBanner.setVisibility(View.GONE);
+        }
     }
 
     private void updateActions(boolean authorized, boolean bound, boolean rooted) {
-        if (primaryBtn == null) {
-            return;
-        }
-        boolean canRun = adbMode() ? adbReadyCache : (authorized && bound);
+        // 一键流程不再依赖"先拿到 root shell"：fake 那条自己会提权。
+        boolean canRun = authorized && bound;
 
-        if (running) {
-            primaryBtn.setText(R.string.action_abort);
-            primaryBtn.setBackgroundResource(R.drawable.ui_btn_danger);
-            primaryBtn.setTextColor(cOnAccent);
-            primaryBtn.setAlpha(1f);
-            primaryBtn.setEnabled(true);
-            primaryHint.setText(R.string.action_running);
-            primaryHint.setVisibility(View.VISIBLE);
-        } else {
-            primaryBtn.setText(R.string.action_start);
-            primaryBtn.setBackgroundResource(R.drawable.ui_btn_primary);
-            primaryBtn.setTextColor(canRun ? cOnAccent : cTextTertiary);
-            primaryBtn.setAlpha(canRun ? 1f : 0.75f);
-            primaryBtn.setEnabled(canRun);
+        actionOneTapBtn.setEnabled(canRun);
+        actionOneTapBtn.setAlpha(canRun ? 1f : 0.45f);
+        actionOneTapHint.setText("active".equals(ksu)
+                ? "已加载（u:r:ksu:s0）· 再点一次只复验 su，不重跑漏洞"
+                : (canRun ? "一次跑完：提权 + ksud late-load，约 15 秒"
+                : missingStep(authorized, bound)));
 
-            String hint;
-            if (!canRun) {
-                hint = missingStep(authorized, bound);
-            } else if ("active".equals(ksu)) {
-                hint = getString(R.string.action_ksu_done);
-            } else if (rooted) {
-                hint = "root Shell 已就绪 · 需要 KSU 请重跑";
-            } else {
-                hint = getString(R.string.action_ready);
-            }
-            primaryHint.setText(hint);
-            primaryHint.setVisibility(hint.isEmpty() ? View.GONE : View.VISIBLE);
-        }
-
-        // 运行中禁掉会冲突的次要操作；导出日志保留
-        for (TextView v : new TextView[]{secImport, secPick, secSettings}) {
-            if (v != null) {
-                v.setEnabled(!running);
-                v.setAlpha(running ? 0.4f : 1f);
-            }
-        }
+        actionShellOnlyBtn.setEnabled(canRun);
+        actionShellOnlyBtn.setAlpha(canRun ? 1f : 0.45f);
+        actionShellOnlyHint.setText(rooted
+                ? "已获取 root Shell（本次开机有效）"
+                : (canRun ? "只提权，不加载 KernelSU（排障用）"
+                : missingStep(authorized, bound)));
     }
 
     private String missingStep(boolean authorized, boolean bound) {
-        if (adbMode()) {
-            return adbReadyCache ? "" : getString(R.string.need_adb);
-        }
         if (!authorized) {
-            return getString(R.string.need_shizuku);
+            return "需先授权 Shizuku";
         }
         if (!bound) {
-            return getString(R.string.need_service);
+            return "需先连接用户服务";
         }
         return "";
     }
@@ -1646,7 +1085,7 @@ public class MainActivity extends Activity {
          * 是把管理器拉起来，让人在"无线调试"里点 Start —— 少一步自己去桌面找。
          */
         if (!safePing()) {
-            Intent i = getPackageManager()
+            android.content.Intent i = getPackageManager()
                     .getLaunchIntentForPackage("moe.shizuku.privileged.api");
             if (i != null) {
                 addLog("Shizuku 未运行，已打开管理器：无线调试 → Start");
@@ -1689,8 +1128,23 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * 在已打开的 root shell 里跑一组只读检查：caps、SELinux 域、/data 访问、
+     * su / ksud 是否存在。用来判断这份 uid=0 到底能干什么，以及 KSU 链路的前置条件。
+     */
+    private static final int REQ_CONF = 0x0C0F;
+
+    /**
      * 选一份 conf 导入。conf 由 PC 侧的 cve98260_auto.py 从 boot.img 生成，
      * 或者手工写；导入后下次「准备」按 release 匹配自动取用，不用重新打包 APK。
+     */
+    private static final int REQ_IMG = 0x0C10;
+
+    /**
+     * 选一份 boot.img，在设备上直接推导 conf（不用 PC）。
+     *
+     * 解析跑在 [com.kpgc.timerroot.ota.Deriver] 里（Kotlin，反射调用）：
+     * carve → kallsyms → 反汇编 call site → BTF。推导结果和 PC 版
+     * cve98260_auto.py 的 20 个字段逐项一致（多台 6.1 真机都对拍过）。
      */
     private void pickImage() {
         if (service == null) {
@@ -1766,6 +1220,7 @@ public class MainActivity extends Activity {
                         toast("请输入 http/https 链接");
                         return;
                     }
+                    showTab(1);
                     deriveFromOta(url);
                 })
                 .setNegativeButton("取消", null);
@@ -1788,7 +1243,7 @@ public class MainActivity extends Activity {
             try {
                 addLog("开始从 OTA 拉取 boot：" + url);
                 Class<?> c = Class.forName("com.kpgc.timerroot.ota.OtaBoot");
-                java.util.function.Consumer<String> sink = this::addLog;
+                java.util.function.Consumer<String> sink = line -> addLog(line);
                 Object r = c.getMethod("fetchBoot", String.class, File.class,
                                 java.util.function.Consumer.class)
                         .invoke(null, url, tmp, sink);
@@ -1905,7 +1360,7 @@ public class MainActivity extends Activity {
             return;
         }
         new Thread(() -> {
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
+            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) {
                     addLog("导入失败：读不到文件");
                     return;
@@ -2026,6 +1481,8 @@ public class MainActivity extends Activity {
      * 识别只认 Build.MANUFACTURER/BRAND，不读隐藏属性，避免被 Android 的
      * hidden-API 限制绊住。iQOO 的 manufacturer 同样是 vivo。
      */
+    private static final String PREF_VIVO = "vivo_mode";   // auto | on | off
+
     private boolean detectedVivo() {
         String m = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase(Locale.US);
         String b = Build.BRAND == null ? "" : Build.BRAND.toLowerCase(Locale.US);
@@ -2104,6 +1561,8 @@ public class MainActivity extends Activity {
 
     /* ---------------------------------------------------------- 连接方式 */
 
+    private static final String PREF_LINK = "link_mode";
+
     private boolean adbMode() {
         return "adb".equals(getSharedPreferences("timer", MODE_PRIVATE)
                 .getString(PREF_LINK, "shizuku"));
@@ -2116,9 +1575,15 @@ public class MainActivity extends Activity {
         applyDetails();
     }
 
-    /** ADB 卡只在 ADB 模式下出现。 */
+    /** 两套 UI 互斥：Shizuku 卡 / ADB 卡只显示一个。 */
     private void applyLinkMode() {
         boolean adb = adbMode();
+        if (guideCard != null) {
+            guideCard.setVisibility(adb ? View.GONE : View.VISIBLE);
+        }
+        if (actionsCard != null) {
+            actionsCard.setVisibility(adb ? View.GONE : View.VISIBLE);
+        }
         if (adbCard != null) {
             adbCard.setVisibility(adb ? View.VISIBLE : View.GONE);
         }
@@ -2126,6 +1591,39 @@ public class MainActivity extends Activity {
             detailLink.setText(adb ? "ADB 直连 · 点此更改" : "Shizuku · 点此更改");
         }
         refreshAdbStatus();
+    }
+
+    /**
+     * 手动清理 /data/local/tmp 下的临时残留。
+     *
+     * install() 入口已自动清一次，但那只在"准备"时生效；如果某个 timer.new
+     * 属主是 root 或 SELinux 上下文不对，App 删不掉，需要用户主动触发并看到
+     * 具体是哪个文件名被挡住了。
+     */
+    private void cleanupTemp() {
+        if (service == null) {
+            toast("服务未连接，先点「开始提权」或「准备」");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("清理临时文件？")
+                .setMessage("/data/local/tmp 下的 timer.new、timer.new.<pid>、"
+                        + "timer.<pid>.conf 会被删除。\n\n"
+                        + "不会动 timer、timer.conf、运行日志和导入的 conf。")
+                .setPositiveButton("清理", (d, w) -> {
+                    try {
+                        String r = service.cleanupTemp();
+                        addLog("清理：" + r);
+                        toast(r);
+                        if (detailTemp != null) {
+                            detailTemp.setText("点此清理");
+                        }
+                    } catch (Throwable t) {
+                        toast("清理失败：" + t);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showLinkPicker() {
@@ -2143,6 +1641,8 @@ public class MainActivity extends Activity {
                 .setNegativeButton("取消", null)
                 .show();
     }
+
+    private static final int REQ_NOTIF = 0x0A11;
 
     /**
      * 配对入口：直接发一条带输入框的通知。
@@ -2228,23 +1728,12 @@ public class MainActivity extends Activity {
                         + "- 约 15 秒，成功后 su 在 u:r:ksu:s0\n"
                         + "- 父进程会 park，用完重启清理\n"
                         + "- 运行期间不要操作设备")
-                .setPositiveButton("开始", (d, w) -> {
-                    beginRun();
-                    new Thread(() -> {
-                        try {
-                            addLog("[adb] 开始一键流程");
-                            String out = AdbFlow.oneTap(this, this::addLog);
-                            addLog("[adb] 结束" + (out.isEmpty() ? "（无日志）" : "，见上面"));
-                            boolean ok = out.contains("uid=0");
-                            ui.post(() -> finishRun(ok, true,
-                                    ok ? null : getString(R.string.hint_ksu)));
-                        } catch (Throwable t) {
-                            addLog("[adb] 执行失败：" + t);
-                            ui.post(() -> finishRun(false, true, getString(R.string.hint_ksu)));
-                        }
-                        refreshAdbStatus();
-                    }).start();
-                })
+                .setPositiveButton("开始", (d, w) -> new Thread(() -> {
+                    addLog("[adb] 开始一键流程");
+                    String out = AdbFlow.oneTap(this, this::addLog);
+                    addLog("[adb] 结束" + (out.isEmpty() ? "（无日志）" : "，见上面"));
+                    refreshAdbStatus();
+                }).start())
                 .setNegativeButton("取消", null)
                 .show();
     }
@@ -2254,11 +1743,8 @@ public class MainActivity extends Activity {
             return;
         }
         if (!adbMode()) {
+            adbStatus.setText("当前是 Shizuku 模式");
             adbReadyCache = false;
-            ui.post(() -> {
-                adbStatus.setText("当前是 Shizuku 模式");
-                applyDetails();
-            });
             return;
         }
         new Thread(() -> {
@@ -2270,10 +1756,7 @@ public class MainActivity extends Activity {
             }
             adbReadyCache = ok;
             final boolean f = ok;
-            ui.post(() -> {
-                adbStatus.setText(f ? "已连接 · shell 可用" : "未连接（先配对并连接）");
-                applyDetails();
-            });
+            ui.post(() -> adbStatus.setText(f ? "已连接 · shell 可用" : "未连接（先配对并连接）"));
         }).start();
     }
 
@@ -2455,7 +1938,6 @@ public class MainActivity extends Activity {
             addLog("请先绑定服务");
             return;
         }
-        beginRun();
         new Thread(() -> {
             try {
                 // Always (re)install before running: the binary may not exist
@@ -2465,7 +1947,6 @@ public class MainActivity extends Activity {
                 if (inst.startsWith("安装失败") || inst.contains("conf=none")) {
                     addLog("准备未完成，不启动提权");
                     ui.post(() -> {
-                        finishRun(false, false, getString(R.string.hint_conf_missing));
                         toast(inst);
                         refreshDetails();
                     });
@@ -2474,19 +1955,14 @@ public class MainActivity extends Activity {
                 String out = service.openRoot();
                 rootOpen = out.startsWith("已获得 root");
                 addLog(out);
-                final boolean ok = rootOpen;
-                ui.post(() -> {
-                    finishRun(ok, false, getString(R.string.hint_cred));
-                    applyDetails();
-                });
+                ui.post(this::applyDetails);
                 if (rootOpen && !"active".equals(ksu)) {
-                    // 备选路径：只提权。要走 KernelSU 直接点主按钮，
+                    // 备选路径：只提权。要走 KernelSU 直接点上面那个一键按钮，
                     // 它会自己再跑一次（fake cred），不需要这里的 shell。
-                    addLog("已获得 root Shell —— 要 KernelSU 请点「开始提权」");
+                    addLog("已获得 root Shell —— 要 KernelSU 请点「一键 root + KernelSU」");
                 }
             } catch (Throwable t) {
                 addLog("提权失败：" + t);
-                ui.post(() -> finishRun(false, false, getString(R.string.hint_cred)));
             }
         }).start();
     }
@@ -2501,12 +1977,13 @@ public class MainActivity extends Activity {
             return;
         }
         new AlertDialog.Builder(this)
-                .setTitle("开始提权？")
+                .setTitle("一键 root + KernelSU？")
                 .setMessage("一次跑完：清 panic_on_warn → 伪造 cred → 关 SELinux → "
                         + "启动 rootd → ksud late-load。\n\n"
                         + "- 约 10~20 秒，成功后 su 在 u:r:ksu:s0\n"
                         + "- 父进程会挂起（park），用完重启清理\n"
-                        + "- 运行期间不要操作设备")
+                        + "- 运行期间不要操作设备\n\n"
+                        + "不必先点「只获取 root Shell」，那条是排障用的备选路径。")
                 .setPositiveButton("开始", (d, w) -> runOneTap())
                 .setNegativeButton("取消", null)
                 .show();
@@ -2543,11 +2020,10 @@ public class MainActivity extends Activity {
          * 两分钟内直接忽略。
          */
         if (System.currentTimeMillis() - oneTapStartedAt < 120_000L) {
-            addLog("提权流程刚跑过，忽略这次点击（失败请先重启）");
+            addLog("KernelSU 流程刚跑过，忽略这次点击（失败请先重启）");
             return;
         }
         oneTapStartedAt = System.currentTimeMillis();
-        beginRun();
         new Thread(() -> {
             try {
                 // The fake stage re-execs the binary from /data/local/tmp; if
@@ -2556,7 +2032,6 @@ public class MainActivity extends Activity {
                 addLog(inst);
                 if (inst.startsWith("安装失败") || inst.contains("conf=none")) {
                     addLog("准备未完成，不加载 KernelSU");
-                    ui.post(() -> finishRun(false, true, getString(R.string.hint_conf_missing)));
                     return;
                 }
                 String first = service.runDetached("fake");
@@ -2566,13 +2041,8 @@ public class MainActivity extends Activity {
                 int seen = first.length();
                 final long start = System.currentTimeMillis();
                 boolean loaded = false;
-                boolean aborted = false;
                 String failure = null;
                 while (System.currentTimeMillis() - start < 90000) {
-                    if (abortRequested) {
-                        aborted = true;
-                        break;
-                    }
                     Thread.sleep(1000);
                     String tail = service.readLog();
                     if (tail.length() > seen) {
@@ -2600,10 +2070,10 @@ public class MainActivity extends Activity {
                         });
                     }
                 }
-                if (!loaded && failure == null && !aborted) {
+                if (!loaded && failure == null) {
                     failure = "timed out after 90s";
                 }
-                if (!loaded && !aborted) {
+                if (!loaded) {
                     // park 之后进程会一直挂着，先把 UI 日志 + 原生日志一起导出
                     addLog(service.exportLog(uiLogText()));
                 }
@@ -2627,16 +2097,12 @@ public class MainActivity extends Activity {
                 final boolean ok = loaded;
                 final boolean suOk = suOut.contains("u:r:ksu:s0");
                 final String reason = failure;
-                final boolean wasAborted = aborted;
                 ui.post(() -> {
-                    if (wasAborted && abortRequested) {
-                        // 中止已经由 abortRun() 收尾，不在这里再标一次失败
-                        return;
-                    }
+                    applyDetails();
                     if (ok) {
                         // fake 那条跑通就说明 rootd 已经在监听，root 是确实拿到的
                         rootOpen = true;
-                        finishRun(true, true, null);
+                        applyDetails();
                         refreshDetails();
                         if (suOk) {
                             showKsuReady();
@@ -2644,21 +2110,16 @@ public class MainActivity extends Activity {
                             toast("KernelSU 模块已加载，但 su 还没通过验证，看日志");
                         }
                     } else {
-                        String hint = wasAborted ? getString(R.string.hint_abort)
-                                : (reason != null && reason.contains("90s"))
-                                ? getString(R.string.hint_timeout)
-                                : (reason != null && reason.contains("selinux"))
-                                ? getString(R.string.hint_selinux)
-                                : getString(R.string.hint_ksu);
-                        finishRun(false, true, hint);
-                        toast("提权未完成：" + (wasAborted ? "已中止" : "见检查点提示"));
-                        addLog("提权未完成：" + reason
+                        statusTitle.setText(R.string.status_failed);
+                        statusTitle.setTextColor(colorRed);
+                        statusSubtitle.setText(reason + " - reboot, then retry");
+                        toast("KernelSU 失败：" + reason);
+                        addLog("KernelSU 失败：" + reason
                                 + " - parked processes remain; reboot to clean up");
                     }
                 });
             } catch (Throwable t) {
-                addLog("执行失败：" + t);
-                ui.post(() -> finishRun(false, true, getString(R.string.hint_ksu)));
+                addLog("KernelSU 执行失败：" + t);
             }
         }).start();
     }
@@ -2670,7 +2131,7 @@ public class MainActivity extends Activity {
                 .setMessage("su 已在 u:r:ksu:s0 下可用。\n\n"
                         + "· 打开管理器给应用授权，模块/超级用户都在那里\n"
                         + "· 本次开机有效，重启即失效（也顺便清掉 park 的进程）\n"
-                        + "· 想再确认一次 su，再点主按钮只会复验，不重跑漏洞")
+                        + "· 想再确认一次 su，再点「一键 root + KernelSU」只会复验，不重跑漏洞")
                 .setPositiveButton("打开管理器", (d, w) -> openManager())
                 .setNeutralButton("重启设备", (d, w) -> reboot())
                 .setNegativeButton("稍后", null)
@@ -2683,7 +2144,7 @@ public class MainActivity extends Activity {
             if (cand == null || cand.isEmpty()) {
                 continue;
             }
-            Intent i = getPackageManager().getLaunchIntentForPackage(cand);
+            android.content.Intent i = getPackageManager().getLaunchIntentForPackage(cand);
             if (i != null) {
                 startActivity(i);
                 return;
@@ -2692,74 +2153,19 @@ public class MainActivity extends Activity {
         toast("没找到 KernelSU 管理器，先安装或手动打开");
     }
 
-    private void beginRun() {
-        for (int i = 0; i < STAGE_COUNT; i++) {
-            stageState[i] = ST_PENDING;
-            stageAttempts[i] = 0;
-            stageDetail[i] = "";
-            stageHint[i] = "";
+    private void stopRoot() {
+        if (service == null) {
+            return;
         }
-        stageState[0] = ST_ACTIVE;
-        plantNoZombie = 0;
-        abortRequested = false;
-        running = true;
-        renderStages();
-        applyDetails();
-    }
-
-    private void finishRun(boolean ok, boolean ksuFlow, String hint) {
-        running = false;
-        if (ok) {
-            int upto = ksuFlow ? STAGE_COUNT - 1 : STAGE_COUNT - 2;
-            for (int i = 0; i <= upto; i++) {
-                stageState[i] = ST_SUCCESS;
-                stageHint[i] = "";
+        new Thread(() -> {
+            try {
+                addLog(service.closeRoot());
+                rootOpen = false;
+                ui.post(this::applyDetails);
+            } catch (Throwable t) {
+                addLog("停止失败：" + t);
             }
-            if (!ksuFlow) {
-                stageDetail[STAGE_COUNT - 1] = "本次只提权，未加载 KSU";
-            }
-        } else {
-            boolean alreadyFailed = false;
-            for (int i = 0; i < STAGE_COUNT; i++) {
-                if (stageState[i] == ST_FAILED) {
-                    alreadyFailed = true;
-                    break;
-                }
-            }
-            if (!alreadyFailed) {
-                int i = activeIndex();
-                if (i < 0) {
-                    for (int j = 0; j < STAGE_COUNT; j++) {
-                        if (stageState[j] == ST_PENDING) {
-                            i = j;
-                            break;
-                        }
-                    }
-                }
-                if (i < 0) {
-                    i = STAGE_COUNT - 1;
-                }
-                fail(i, hint);
-            }
-        }
-        renderStages();
-        applyDetails();
-    }
-
-    /** 中止：停止轮询并关闭 root shell；已 park 的内核进程只能靠重启清理。 */
-    private void abortRun() {
-        abortRequested = true;
-        finishRun(false, true, getString(R.string.hint_abort));
-        if (service != null) {
-            new Thread(() -> {
-                try {
-                    addLog(service.closeRoot());
-                } catch (Throwable t) {
-                    addLog("中止失败：" + t);
-                }
-            }).start();
-        }
-        addLog("已中止：后续不再读取日志，park 的进程需重启清理");
+        }).start();
     }
 
     private void reboot() {
@@ -2776,7 +2182,7 @@ public class MainActivity extends Activity {
                             final String result = service.rebootDevice();
                             ui.post(() -> toast(result));
                         } catch (Throwable t) {
-                            ui.post(() -> toast("重启失败：" + t));
+                            ui.post(() -> toast("reboot failed: " + t));
                         }
                     }).start();
                 })
@@ -2865,148 +2271,27 @@ public class MainActivity extends Activity {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("TimerRoot", uiLogText()));
-                addLog("日志已复制");
+                addLog("log copied");
             }
         } catch (Throwable t) {
-            addLog("复制失败：" + t);
+            addLog("copy failed: " + t);
         }
-    }
-
-    private void confirmClearLog() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.log_clear_title)
-                .setMessage(R.string.log_clear_msg)
-                .setPositiveButton(R.string.log_clear, (d, w) -> {
-                    if (logText != null) {
-                        logText.setText("");
-                    }
-                    addLog(getString(R.string.log_clear_done));
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
-    }
-
-    private void showSettings() {
-        if (running) {
-            toast("正在运行，稍后再改设置");
-            return;
-        }
-        final String[] items = {
-                "连接方式：" + (adbMode() ? "ADB 直连" : "Shizuku"),
-                "ADB 配对（无线调试）",
-                "KernelSU 管理器",
-                "vivo 适配",
-                "重新准备（安装二进制 + 选 conf）",
-                "诊断 ids",
-                "自检（root Shell）",
-                "通过 rootd 执行命令",
-                "查看上次运行日志",
-                "从 OTA 链接推导配置",
-                "检查 Shizuku 状态",
-                "只获取 root Shell（排障）",
-                "清理临时文件"
-        };
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.settings_title)
-                .setItems(items, (d, which) -> {
-                    switch (which) {
-                        case 0:
-                            showLinkPicker();
-                            break;
-                        case 1:
-                            startAdbPairing();
-                            break;
-                        case 2:
-                            showManagerPicker();
-                            break;
-                        case 3:
-                            showVivoPicker();
-                            break;
-                        case 4:
-                            prepare();
-                            break;
-                        case 5:
-                            run("ids", "ids");
-                            break;
-                        case 6:
-                            selfCheck();
-                            break;
-                        case 7:
-                            rootdPrompt();
-                            break;
-                        case 8:
-                            showLastRun();
-                            break;
-                        case 9:
-                            promptOtaUrl();
-                            break;
-                        case 10:
-                            showShizuku();
-                            break;
-                        case 11:
-                            confirmShellOnly();
-                            break;
-                        case 12:
-                            cleanupTemp();
-                            break;
-                        default:
-                            break;
-                    }
-                })
-                .setNegativeButton(R.string.settings_close, null)
-                .show();
-    }
-
-    /**
-     * 手动清理临时残留。
-     *
-     * 自动清理只覆盖"准备阶段之前"这一个时机；如果某个 timer.new 属于 root
-     * 或 SELinux 上下文不对，App 自己删不掉，只能靠这里给用户一个明确入口，
-     * 并把删不掉的名字报出来（通常是提示用 root 删或重启）。
-     */
-    private void cleanupTemp() {
-        if (service == null) {
-            toast("服务未连接，先点「开始提权」或「重新准备」");
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("清理临时文件？")
-                .setMessage("/data/local/tmp 下的 timer.new、timer.new.<pid>、"
-                        + "timer.<pid>.conf 会被删除。\n\n"
-                        + "不会动 timer、timer.conf、运行日志和导入的 conf。")
-                .setPositiveButton("清理", (d, w) -> {
-                    try {
-                        String r = service.cleanupTemp();
-                        addLog("清理：" + r);
-                        toast(r);
-                    } catch (Throwable t) {
-                        toast("清理失败：" + t);
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
     }
 
     private void addLog(String text) {
-        if (text == null) {
-            return;
-        }
         String stamp = clock.format(new Date());
         StringBuilder sb = new StringBuilder();
         for (String line : text.split("\n")) {
             sb.append(stamp).append("  ").append(line).append('\n');
         }
         Log.i(TAG, text.replace('\n', ' '));
-        final String block = sb.toString();
         ui.post(() -> {
             if (logText != null) {
-                logText.append(block);
-                if (logBody != null && logBody.getVisibility() == View.VISIBLE && autoScroll) {
+                logText.append(sb.toString());
+                if (autoScroll) {
                     logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
                 }
             }
-            trackLog(text);
-            renderStages();
         });
     }
 }

@@ -1,92 +1,42 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <resources>
     <string name="app_name">TimerRoot</string>
+
+    <!-- 标题 -->
     <string name="title_home">TimerRoot</string>
+    <string name="title_log">日志</string>
 
-    <!-- 连接/总状态 -->
+    <!-- 状态总览 -->
     <string name="status_disconnected">未连接</string>
-    <string name="status_connecting">已连接 Shizuku</string>
+    <string name="status_connected">已连接 Shizuku</string>
     <string name="status_ready">已就绪</string>
-    <string name="status_rooted">已提权</string>
-    <string name="status_failed">未完成</string>
+    <string name="status_rooted">已越狱 (root)</string>
+    <string name="status_failed">失败 (需重启)</string>
 
-    <!-- 状态胶囊 -->
-    <string name="chip_pending">待开始</string>
-    <string name="chip_running">进行中</string>
-    <string name="chip_success">已成功</string>
-    <string name="chip_failed">已失败</string>
-    <string name="chip_conf_ready">conf 已匹配</string>
-
-    <!-- 设备与配置卡 -->
-    <string name="device_title">设备与配置</string>
-    <string name="label_model">机型</string>
-    <string name="label_kernel">内核</string>
-    <string name="label_conf">conf</string>
-    <string name="conf_pending">启动时按 uname -r 校验</string>
-    <string name="conf_ok">匹配</string>
-    <string name="conf_bad">不匹配</string>
-
-    <!-- 检查点 -->
-    <string name="stage_title">提权检查点</string>
-    <string name="stage_conf">conf 校验</string>
-    <string name="stage_env">环境探测</string>
-    <string name="stage_base">base 校准</string>
-    <string name="stage_slide">slide 校准</string>
-    <string name="stage_cred">cred 写入</string>
-    <string name="stage_ksu">rootd + KSU</string>
-    <string name="st_pending">未开始</string>
-    <string name="st_active">进行中</string>
-    <string name="st_success">成功</string>
-    <string name="st_retry">重试中</string>
-    <string name="st_failed">失败</string>
-    <string name="st_attempt">第 %1$d 次</string>
-
-    <!-- 失败提示（人话） -->
-    <string name="hint_conf_mismatch">本机内核 %1$s 与 conf release %2$s 不一致，需导入对应配置</string>
-    <string name="hint_conf_missing">没有与内核匹配的 conf，先导入或推导一份</string>
-    <string name="hint_env">环境探测失败，确认连接可用后重跑</string>
-    <string name="hint_base">base 校准失败，建议重启后重跑</string>
-    <string name="hint_slide">slide 校准不可信，建议重跑</string>
-    <string name="hint_cred">cred 写入未落地，建议重启后重跑</string>
-    <string name="hint_ksu">rootd/KSU 未就绪，重启后重试</string>
-    <string name="hint_abort">已中止，park 的进程需重启清理</string>
-    <string name="hint_selinux">selinux 阶段未抢到窗口，建议重启后重跑</string>
-    <string name="hint_timeout">等待 KSU 加载超时，重启后重试</string>
-
-    <!-- 底部操作 -->
-    <string name="action_start">开始提权</string>
-    <string name="action_abort">中止</string>
-    <string name="sec_import">导入 conf</string>
-    <string name="sec_pick">选择文件</string>
-    <string name="sec_settings">设置</string>
-    <string name="sec_export">导出日志</string>
-    <string name="action_running">运行中，请勿操作设备</string>
-    <string name="action_ksu_done">KernelSU 已加载 · 再点一次只复验 su</string>
-    <string name="action_ready">约 10–20 秒 · 成功后重启前有效</string>
-    <string name="need_shizuku">需先授权 Shizuku · 点此处理</string>
-    <string name="need_service">需先连接用户服务 · 点此处理</string>
-    <string name="need_adb">需先在设置里完成 ADB 配对</string>
-    <string name="risk_hint">成功仅本次开机有效 · 失败需重启设备</string>
+    <!-- 引导/依赖 -->
+    <string name="guide_title">引导</string>
+    <string name="step_shizuku">Shizuku</string>
+    <string name="step_prepare">准备</string>
+    <string name="step_diagnose">诊断</string>
+    <string name="step_root">root + KernelSU</string>
     <string name="grant_shizuku">去授权 Shizuku</string>
 
-    <!-- 日志 -->
-    <string name="log_title">原始日志</string>
-    <string name="log_expand">展开</string>
-    <string name="log_collapse">收起</string>
-    <string name="log_export">导出</string>
-    <string name="log_copy">复制</string>
-    <string name="log_clear">清空</string>
-    <string name="log_clear_title">清空日志？</string>
-    <string name="log_clear_msg">只清空界面上的文本，不影响设备上的日志文件。</string>
-    <string name="log_clear_done">日志已清空</string>
-    <string name="log_back_bottom">↓ 回到底部</string>
+    <!-- 主操作 -->
+    <string name="action_root">只获取 root Shell</string>
+    <string name="action_ksu">一键 root + KernelSU</string>
+    <string name="action_stop">停止</string>
+    <string name="adb_pair">配对并连接</string>
+    <string name="adb_run">一键 root + KernelSU</string>
+    <string name="adb_su">复验 su</string>
+    <string name="adb_drop">断开</string>
+    <string name="adb_manual">手动填端口</string>
 
     <!-- 设备详情 -->
     <string name="detail_title">设备详情</string>
     <string name="detail_model">机型</string>
     <string name="detail_kernel">内核</string>
     <string name="detail_kernel_ver">内核版本</string>
-    <string name="detail_ksud">ksud</string>
+    <string name="detail_ksud">ksud 路径</string>
     <string name="detail_ksu">KernelSU</string>
     <string name="detail_selinux">SELinux</string>
     <string name="detail_seccomp">Seccomp</string>
@@ -94,17 +44,35 @@
     <string name="detail_manager">管理器</string>
     <string name="detail_vivo">vivo 适配</string>
     <string name="detail_link">连接方式</string>
+    <string name="detail_temp">临时文件</string>
 
-    <!-- ADB -->
-    <string name="adb_title">ADB 直连</string>
-    <string name="adb_hint">不装 Shizuku：开发者选项 → 无线调试 →「使用配对码配对设备」，再从通知栏输入 6 位配对码。</string>
-    <string name="adb_pair">配对并连接</string>
-    <string name="adb_run">用 ADB 执行一键提权</string>
-    <string name="adb_su">复验 su</string>
-    <string name="adb_drop">断开</string>
-    <string name="adb_manual">手动填端口</string>
+    <!-- 工具 -->
+    <string name="tool_config">配置</string>
+    <string name="tool_diagnose">诊断</string>
+    <string name="tool_log">日志</string>
+    <string name="tool_import">导入配置</string>
+    <string name="tool_derive">推导配置</string>
+    <string name="tool_derive_ota">OTA 链接推导</string>
+    <string name="tool_prepare">准备</string>
+    <string name="tool_diag">诊断</string>
+    <string name="tool_selfcheck">自检</string>
+    <string name="tool_lastlog">上次日志</string>
+    <string name="tool_rootcmd">root 命令</string>
+    <string name="tool_shizuku">Shizuku</string>
 
-    <!-- 设置 -->
-    <string name="settings_title">设置</string>
-    <string name="settings_close">关闭</string>
+    <!-- Tab -->
+    <string name="tab_home">Home</string>
+    <string name="tab_log">Log</string>
+
+    <!-- 日志操作 -->
+    <string name="log_export">导出</string>
+    <string name="log_copy">复制</string>
+    <string name="log_clear">清空</string>
+    <string name="log_clear_title">清空日志？</string>
+    <string name="log_clear_msg">日志内容将被清空，此操作不可撤销。</string>
+    <string name="log_clear_done">日志已清空</string>
+    <string name="log_back_bottom">↓回到底部</string>
+
+    <!-- 风险提示 -->
+    <string name="risk_hint">成功仅本次开机有效 · 失败需重启设备</string>
 </resources>
