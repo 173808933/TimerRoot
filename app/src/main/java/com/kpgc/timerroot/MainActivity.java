@@ -146,6 +146,9 @@ public class MainActivity extends Activity {
     /** 本次连接是否已经自动切回过主界面（断开时重置） */
     private boolean adbReturnedToApp;
 
+    /** 是否正在后台探测 su 状态（防止重复发起） */
+    private boolean rootProbing;
+
     private volatile boolean rootOperationRunning;
     private LinearLayout rootProgressCard;
     private ProgressBar rootProgressBar;
@@ -1089,6 +1092,51 @@ public class MainActivity extends Activity {
             }).start();
         }
         applyDetails();
+        // root 是内核里的真实状态，跟 ADB 连没连没关系：
+        // 每次进界面都在后台探一次 su，探到就把状态恢复回来。
+        probeRootState();
+    }
+
+    /**
+     * 后台探一次 root 状态。
+     *
+     * root 不会因为 App 重启、ADB 断开而消失 —— KSU 的 su 是内核在 execve
+     * 时顶上去的，只要这次开机跑过漏洞就一直在。之前的 `clearAdbRuntimeState()`
+     * 在 ADB 一断就把 rootOpen 置 false，于是界面显示“还没连”“先完成 ADB 配对”，
+     * 明明 root 还在。
+     *
+     * 这里用 App 进程直接 su -c id 来判定，不依赖任何连接通道。
+     */
+    private void probeRootState() {
+        if (rootProbing) {
+            return;
+        }
+        rootProbing = true;
+        new Thread(() -> {
+            String out = runSuDirect("id");
+            boolean rooted = out.contains("uid=0");
+            boolean ksuDomain = out.contains("u:r:ksu:s0");
+            final boolean r = rooted;
+            final boolean k = ksuDomain;
+            ui.post(() -> {
+                rootProbing = false;
+                if (r && !rootOpen) {
+                    rootOpen = true;
+                    if (k) {
+                        ksu = "active";
+                    }
+                    addLog("[root] 探到 su 仍在（uid=0），恢复 root 状态");
+                    applyDetails();
+                    refreshSelinuxButton();
+                } else if (r) {
+                    /* 状态本来就是 root，只补上 ksu 域信息 */
+                    if (k && !"active".equals(ksu)) {
+                        ksu = "active";
+                        applyDetails();
+                    }
+                }
+            });
+        }, "TimerRoot-RootProbe").start();
     }
 
     private String serviceBuild = "";
@@ -1332,7 +1380,11 @@ public class MainActivity extends Activity {
         boolean adb = adbMode();
         boolean connected = adb ? adbReadyCache : authorized && bound;
         boolean busy = preparing || rootOperationRunning;
-        boolean canRun = connected && !busy;
+        /*
+         * 已 root 时不需要连接也能点：跑通之后 su 就在内核里，
+         * 再点一次是复验 su / 改 SELinux，不该被「先完成 ADB 配对」挡住。
+         */
+        boolean canRun = (connected || rootOpen) && !busy;
         boolean hasRoot = rooted || "active".equals(ksu);
 
         actionOneTapBtn.setEnabled(canRun);
@@ -1356,6 +1408,14 @@ public class MainActivity extends Activity {
     }
 
     private String missingStep(boolean authorized, boolean bound) {
+        /*
+         * 已经 root 了就没什么缺的：root 是内核里的真实状态，跟 ADB 在不在无关。
+         * 这里如果还报「需先完成 ADB 配对并连接」，就会出现「su 明明能用、
+         * 按钮却灰着让人去配对」的矛盾提示。
+         */
+        if (rootOpen) {
+            return "";
+        }
         if (adbMode()) {
             return adbReadyCache ? "" : "需先完成 ADB 配对并连接";
         }
@@ -2476,17 +2536,27 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * ADB 断开时清运行态。
+     *
+     * 注意：**root 状态不在这里清**。root 是内核里真实存在的东西
+     * （KSU 的 su + 这次开机注入的 cred），跟无线调试连没连毫无关系。
+     * 以前这里把 rootOpen 置 false，导致用户关掉 ADB 再打开 App 就显示
+     * “还没连 / 先完成 ADB 配对”，明明 su 还能用。
+     *
+     * 真正的 root 状态由 probeRootState() 在后台用 su -c id 探出来。
+     * 这里只清「跟这次 ADB 会话绑定」的东西。
+     */
     private void clearAdbRuntimeState() {
         adbPrepared = false;
         adbAutoPrepared = false;
-        rootOpen = false;
-        ksu = "unknown";
         ksud = "-";
         mgr = "auto";
-        selinux = "-";
         seccomp = "-";
         /* 断开后允许下一次连上时再自动切回主界面 */
         adbReturnedToApp = false;
+        /* ADB 断了就探一次 su，root 还在的话把状态恢复回来 */
+        probeRootState();
     }
 
     private void onAdbPairingFinished() {
@@ -3210,10 +3280,6 @@ public class MainActivity extends Activity {
     private volatile boolean lastSuOk;
 
     private void verifySu() {
-        if (!adbMode() && service == null) {
-            addLog("请先绑定服务");
-            return;
-        }
         long age = SystemClock.elapsedRealtime() - lastSuCheckedAt;
         if (lastSuCheckedAt > 0 && age < 10_000L) {
             addLog("—— 验证 su —— 复用 " + age + " ms 前的结果（不重复跑 su）");
@@ -3225,22 +3291,52 @@ public class MainActivity extends Activity {
             return;
         }
         new Thread(() -> {
+            String out = "";
+            String via = "";
+            /*
+             * 先走 App 进程直接 su —— 这条路不依赖 ADB，也不依赖 Shizuku，
+             * root 在就一定能跑到。以前无条件走 AdbFlow.suCheck，无线调试一断
+             * 就报 “ADB 未连接”，明明 su 好好的。
+             */
             try {
-                final String out = adbMode() ? AdbFlow.suCheck(this) : service.suCheck();
-                addLog("—— 验证 su ——\n" + out.trim());
-                final boolean ok = out.contains("u:r:ksu:s0");
-                final boolean rooted = out.contains("uid=0");
-                lastSuCheckedAt = SystemClock.elapsedRealtime();
-                lastSuOk = ok;
-                ui.post(() -> {
-                    ksu = ok ? "active" : "unknown";
-                    rootOpen = rooted && !ok;
-                    applyDetails();
-                    toast(ok ? "su 可用（u:r:ksu:s0）" : "su 未通过验证，看日志");
-                });
-            } catch (Throwable t) {
-                addLog("验证 su 失败：" + t);
+                String direct = runSuDirect("id");
+                if (direct.contains("uid=0")) {
+                    out = direct;
+                    via = "[app>su] ";
+                }
+            } catch (Throwable ignored) {
             }
+            /* App 直接 su 没拿到才回退到 ADB / Shizuku 通道 */
+            if (out.isEmpty()) {
+                try {
+                    if (adbMode() && adbReadyCache) {
+                        out = AdbFlow.suCheck(this);
+                        via = "[adb] ";
+                    } else if (service != null) {
+                        out = service.suCheck();
+                        via = "[shizuku] ";
+                    } else {
+                        out = "ADB 未连接，且 App 进程直接 su 也没拿到 uid=0";
+                        via = "[none] ";
+                    }
+                } catch (Throwable t) {
+                    out = "验证 su 失败：" + t;
+                    via = "[err] ";
+                }
+            }
+            addLog("—— 验证 su ——\n" + via + out.trim());
+            final boolean ok = out.contains("u:r:ksu:s0");
+            final boolean rooted = out.contains("uid=0");
+            lastSuCheckedAt = SystemClock.elapsedRealtime();
+            lastSuOk = ok;
+            ui.post(() -> {
+                ksu = ok ? "active" : "unknown";
+                rootOpen = rooted;
+                applyDetails();
+                refreshSelinuxButton();
+                toast(ok ? "su 可用（u:r:ksu:s0）"
+                        : (rooted ? "su 可用（uid=0，但不在 ksu 域）" : "su 未通过验证，看日志"));
+            });
         }).start();
     }
 
@@ -3488,14 +3584,65 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * 在 App 自己的进程里直接跑一条 su 命令。
+     *
+     * 为什么需要这个：root 之后改 SELinux 不该再依赖无线调试。
+     * KernelSU 的 su 是内核在 execve 里顶上去的，本 App 进程直接
+     * fork 一个 /system/bin/su 就能拿到 uid=0，不需要 ADB shell 也不需要 Shizuku。
+     *
+     * 注意：UID 是 App 自己的（u0_aXXX），不是 shell(2000)，
+     * 所以 KSU 会按包名授权 —— 第一次会弹授权框，之后走白名单。
+     *
+     * 返回 stdout+stderr 合并结果；执行失败返回空串。
+     */
+    private String runSuDirect(String cmd) {
+        Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder("/system/bin/su", "-c", cmd);
+            pb.redirectErrorStream(true);
+            p = pb.start();
+            java.io.InputStream in = p.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            long deadline = System.currentTimeMillis() + 8000L;
+            while (System.currentTimeMillis() < deadline) {
+                int avail = in.available();
+                if (avail > 0) {
+                    int r = in.read(buf, 0, Math.min(avail, buf.length));
+                    if (r > 0) {
+                        bos.write(buf, 0, r);
+                    }
+                } else if (!p.isAlive()) {
+                    break;
+                } else {
+                    Thread.sleep(20);
+                }
+            }
+            return new String(bos.toByteArray(), "UTF-8").trim();
+        } catch (Throwable t) {
+            return "";
+        } finally {
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /**
      * 读当前 SELinux 状态并刷新那个开关按钮的文案。
-     * 只在已经 root、ADB 连着的时候有实际意义，其他情况按钮置灰。
+     *
+     * 判据只看 root：root 之后走的是 /system/bin/su 或 rootd.sock，
+     * 两者都不依赖无线调试那条 ADB 连接。之前要求 adbReadyCache 是错的 ——
+     * 用户拿完 root 常常断开 ADB，此时改 SELinux 完全不需要重连。
      */
     private void refreshSelinuxButton() {
         if (selinuxBtn == null) {
             return;
         }
-        boolean canUse = adbMode() && adbReadyCache && rootOpen;
+        boolean canUse = rootOpen;
         selinuxBtn.setAlpha(canUse ? 1f : 0.45f);
         selinuxBtn.setText(selinuxPermissive
                 ? R.string.action_selinux_on : R.string.action_selinux);
@@ -3509,36 +3656,69 @@ public class MainActivity extends Activity {
     /**
      * 点一下切换 SELinux 宽容 / 强制。
      *
-     * 走 AdbFlow.setSelinuxPermissive，内部依次试 rootd、su、直接写 sysfs，
-     * 最后回读确认。结果写进日志，同时刷新按钮。
+     * 通道顺序：App 进程直接 su（不需要 ADB） → AdbFlow（ADB/rootd 兜底）。
+     * 前一条命中就不用碰 ADB，断网、断无线调试都能改。
      */
     private void toggleSelinux() {
-        if (!adbMode() || !adbReadyCache) {
-            toast("先连上无线调试");
-            return;
-        }
         if (!rootOpen) {
             toast("先跑一次一键 root");
             return;
         }
         final boolean target = !selinuxPermissive;
+        final String arg = target ? "0" : "1";
+        final String want = target ? "Permissive" : "Enforcing";
         selinuxBtn.setEnabled(false);
         selinuxBtn.setAlpha(0.6f);
         new Thread(() -> {
-            String r = AdbFlow.setSelinuxPermissive(this, target);
-            addLog("[selinux] " + (target ? "set 0" : "set 1") + "\n" + r);
-            /*
-             * 判据跟着回读走：末尾那行固定是 "结果：<状态>"。
-             * 用 contains 而不是 endsWith —— endsWith 在结果后面还有
-             * 空白/换行时会误判成失败，实际状态已经切过去了。
-             */
-            boolean ok = r.contains("结果：" + (target ? "Permissive" : "Enforcing"));
-            if (ok) {
+            StringBuilder sb = new StringBuilder();
+            boolean ok = false;
+
+            /* ① 直接 su 写 sysfs —— 不依赖 ADB */
+            String w1 = runSuDirect("echo " + arg + " > /sys/fs/selinux/enforce 2>&1; "
+                    + "cat /sys/fs/selinux/enforce");
+            sb.append("[app>su>sysfs] ").append(w1).append('\n');
+            if (w1.contains(want.equals("Permissive") ? "0" : "1")) {
+                ok = true;
+            }
+
+            /* ② 直接 su setenforce */
+            if (!ok) {
+                String w2 = runSuDirect("setenforce " + arg + " 2>&1; "
+                        + "cat /sys/fs/selinux/enforce");
+                sb.append("[app>su>setenforce] ").append(w2).append('\n');
+                if (w2.contains(want.equals("Permissive") ? "0" : "1")) {
+                    ok = true;
+                }
+            }
+
+            /* ③ 回退到 AdbFlow（ADB shell / rootd） */
+            if (!ok) {
+                String r3 = AdbFlow.setSelinuxPermissive(this, target);
+                sb.append(r3).append('\n');
+                if (r3.contains("结果：" + want)) {
+                    ok = true;
+                }
+            }
+
+            /* 最后再确认一次真实状态 */
+            String finalState = runSuDirect("cat /sys/fs/selinux/enforce").trim();
+            if ("0".equals(finalState)) {
+                ok = ok || want.equals("Permissive");
+            } else if ("1".equals(finalState)) {
+                ok = ok || want.equals("Enforcing");
+            }
+            sb.append("结果：").append(
+                    "0".equals(finalState) ? "Permissive"
+                            : "1".equals(finalState) ? "Enforcing" : "读不到");
+
+            final boolean success = ok;
+            addLog("[selinux] set " + arg + "\n" + sb);
+            if (success) {
                 selinuxPermissive = target;
             }
             ui.post(() -> {
                 selinuxBtn.setEnabled(true);
-                if (ok) {
+                if (success) {
                     toast(target ? "SELinux 已改成宽容模式" : "SELinux 已改回强制模式");
                 } else {
                     toast("没改成功，看日志");
