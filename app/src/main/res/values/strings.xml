@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <resources>
-    <string name="app_name">TimerRoot</string>
+    <string name="app_name">TimerRoot Next</string>
 
-    <string name="title_home">TimerRoot</string>
+    <string name="title_home">TimerRoot Next</string>
     <string name="title_log">日志</string>
+
+    <!-- 启动作者提示 -->
+    <string name="about_title">TimerRoot Next</string>
+    <string name="about_message">改作者：QQ 1029137619\n原作者：酷安 @Lefteris</string>
+    <string name="about_ok">知道了</string>
 
     <!-- 状态总览 -->
     <string name="status_disconnected">adb无线调试未连接</string>

@@ -290,7 +290,7 @@ public class MainActivity extends Activity {
         showTab(0);
         refreshDetails();
         applyLinkMode();
-        addLog("TimerRoot 已就绪");
+        addLog("TimerRoot Next 已就绪");
         if (safePing() && safePermission() == 0) {
             bindService();
         }
@@ -298,6 +298,26 @@ public class MainActivity extends Activity {
         ui.postDelayed(this::requestNotifPermissionOnLaunch, 400);
         // 启动即预准备：ADB 模式下一进应用就在后台部署 timer/conf，点一键 root 时直接复用。
         ui.postDelayed(this::startPrewarmIfPossible, 800);
+        // 作者信息，每次启动弹一次
+        ui.postDelayed(this::showAboutOnce, 200);
+    }
+
+    /**
+     * 启动时的作者提示。
+     *
+     * 每次启动都弹，不做「只弹一次」——这是署名，不是打扰。
+     * 用 postDelayed 让它排在界面首帧之后，避免和布局初始化抢时序。
+     */
+    private void showAboutOnce() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.about_title)
+                .setMessage(R.string.about_message)
+                .setPositiveButton(R.string.about_ok, null)
+                .setCancelable(true)
+                .show();
     }
 
     private void loadColors() {
