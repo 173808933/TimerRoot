@@ -164,7 +164,7 @@ public class UserService extends IUserService.Stub {
             String carried = backupPreviousLog();
             return "已安装 " + new File(BIN).length() + " 字节，release=" + release
                     + ", conf=" + (confPicked == null ? "none" : confPicked)
-                    + " (uid=" + android.system.Os.getuid() + ")\n" + prepareKsud()
+                    + " (uid=" + android.system.Os.getuid() + ")\n" + prepareKsudForInstall()
                     + "\n" + prepareSystem() + (carried.isEmpty() ? "" : "\n" + carried);
         } catch (Throwable t) {
             return "安装失败：" + t;
@@ -215,8 +215,8 @@ public class UserService extends IUserService.Stub {
             String cmd = "cd /data/local/tmp && " + env + "setsid " + BIN + " --conf " + confPath
                     + " " + args + " >" + LOG + " 2>&1 </dev/null &";
             Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c", cmd});
-            Thread.sleep(2000);
-            return readLog();
+            Thread.sleep(500);
+            return readLogTail();
         } catch (Throwable t) {
             return "启动失败：" + t;
         }
@@ -229,6 +229,43 @@ public class UserService extends IUserService.Stub {
             return readAll(in, 1024 * 1024);
         } catch (Throwable t) {
             return "";
+        }
+    }
+
+    @Override
+    public String readLogTail() {
+        final int maxBytes = 32 * 1024;
+        try {
+            File file = new File(LOG);
+            long length = file.length();
+            long start = Math.max(0, length - maxBytes);
+            try (FileInputStream in = new FileInputStream(file)) {
+                long skipped = 0;
+                while (skipped < start) {
+                    long n = in.skip(start - skipped);
+                    if (n <= 0) {
+                        break;
+                    }
+                    skipped += n;
+                }
+                return readAll(in, maxBytes);
+            }
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    @Override
+    public String suQuickCheck() {
+        try {
+            String first = shell("timeout 3 su -c id 2>&1").trim();
+            if (first.contains("uid=0")) {
+                return first;
+            }
+            String fallback = shell("timeout 3 /data/adb/ksu/bin/su -c id 2>&1").trim();
+            return fallback.isEmpty() ? first : fallback;
+        } catch (Throwable t) {
+            return "su 快速验证失败：" + t;
         }
     }
 
@@ -259,7 +296,7 @@ public class UserService extends IUserService.Stub {
             });
             pump.setDaemon(true);
             pump.start();
-            Thread.sleep(2000);
+            Thread.sleep(700);
             StringBuilder out = new StringBuilder();
             boolean rooted = false;
             long deadline = System.currentTimeMillis() + 60000;
@@ -330,7 +367,8 @@ public class UserService extends IUserService.Stub {
         String selinux = execOut("getenforce");
         String seccomp = execOut("grep -m1 Seccomp /proc/self/status | awk '{print $2}'");
         String ksud = "not loaded";
-        Matcher m = Pattern.compile("(?:version=|\\[ksu\\] ver=)([^\\n]*)").matcher(readLog());
+        Matcher m = Pattern.compile("(?:version=|\\[ksu\\] ver=)([^\\n]*)")
+                .matcher(readLogTail());
         if (m.find()) {
             ksud = m.group(1).trim();
         } else if (selinux.contains("Permissive")) {
@@ -578,11 +616,13 @@ public class UserService extends IUserService.Stub {
      * 恰恰是没被 KSU 接管时才会露出一个真的（或无用的）存根。
      */
     private String suId() {
-        for (String cand : new String[]{"su", "/system/bin/su", "/data/adb/ksu/bin/su"}) {
-            String r = shell("timeout 6 " + cand + " -c id 2>&1");
-            if (r.contains("uid=0")) {
-                return r;
-            }
+        String r = shell("timeout 2 su -c id 2>&1");
+        if (r.contains("uid=0")) {
+            return r;
+        }
+        r = shell("timeout 2 /data/adb/ksu/bin/su -c id 2>&1");
+        if (r.contains("uid=0")) {
+            return r;
         }
         return null;
     }
@@ -684,15 +724,19 @@ public class UserService extends IUserService.Stub {
             if (!log.isFile() || log.length() == 0) {
                 return "";
             }
+            long size = log.length();
             String dir = "/sdcard/Android/data/" + PKG + "/files";
             String dst = dir + "/last-run.log";
-            String r = shell("mkdir -p " + dir + " 2>&1; cp -f " + LOG + " " + dst
-                    + " 2>&1; echo __bk=$?").trim();
+            /* 大日志只保留尾部，避免把 install() 的关键路径拖到几十秒。 */
+            String r = shell("mkdir -p " + dir + " 2>/dev/null; "
+                    + "toybox timeout 1 tail -c 262144 " + LOG + " > " + dst
+                    + " 2>/dev/null; echo __bk=$?").trim();
             if (r.contains("__bk=0")) {
-                return "上一次的日志已备份：" + dst + "（" + log.length() + " 字节）";
+                return "上一次日志尾部已备份：" + dst + "（原文件 " + size + " 字节）";
             }
             /* 外部目录不可写时退回 /data/local/tmp，等 Shizuku 起来还能导 */
-            shell("cp -f " + LOG + " " + LOG + ".prev 2>/dev/null");
+            shell("toybox timeout 1 tail -c 262144 " + LOG + " > " + LOG
+                    + ".prev 2>/dev/null");
             return "日志备份失败（" + r + "），已保留 " + LOG + ".prev";
         } catch (Throwable t) {
             return "日志备份异常：" + t;
@@ -700,18 +744,10 @@ public class UserService extends IUserService.Stub {
     }
 
     private String prepareSystem() {
-        String before = memAvailableMb();
-        String r = shell("am kill-all 2>&1; sync; echo __prep_done__");
-        String after = memAvailableMb();
-        boolean ok = r.contains("__prep_done__");
-        return (ok ? "已清理后台：" : "清理后台失败（继续跑）：")
-                + "MemAvailable " + before + " -> " + after + " MB";
-    }
-
-    private String memAvailableMb() {
-        String v = shell("grep MemAvailable /proc/meminfo 2>/dev/null"
-                + " | awk '{print int($2/1024)}'").trim();
-        return v.isEmpty() ? "?" : v;
+        String r = shell("toybox timeout 1 am kill-all 2>&1; rc=$?; echo __prep_done:$rc");
+        boolean ok = r.contains("__prep_done:0");
+        return ok ? "后台清理完成（最多等待 1 秒）"
+                : "后台清理超时或失败，继续执行漏洞";
     }
 
     /**
@@ -741,17 +777,79 @@ public class UserService extends IUserService.Stub {
     }
 
     private String prepareKsud() {
-        String auto = prepareKsudAuto();
         String want = ksuOverride();
 
-        if (want.isEmpty()) {
-            return auto;
+        if (!want.isEmpty()) {
+            String forced = adoptFromApks(listApks(), want);
+            if (forced != null) {
+                return forced + "（手动指定 " + want + "）";
+            }
+            return "指定的 " + want + " 上没有 libksud.so，已回落自动\n"
+                    + prepareKsudAuto();
         }
-        String forced = adoptFromApks(listApks(), want);
-        if (forced != null) {
-            return forced + "（手动指定 " + want + "）";
+
+        String cached = cachedKsud();
+        if (!cached.isEmpty()) {
+            return cached;
         }
-        return "指定的 " + want + " 上没有 libksud.so，已回落自动\n" + auto;
+        return prepareKsudAuto();
+    }
+
+    /**
+     * 安装阶段只复用现成 ksud；默认情况下让 timer 的 late-load 在内核执行阶段
+     * 自己按已知管理器列表识别，避免把 pm 全量扫描和 APK 解压放在提权前。
+     */
+    private String prepareKsudForInstall() {
+        String want = ksuOverride();
+        if (!want.isEmpty()) {
+            String forced = adoptFromApks(listApks(), want);
+            if (forced != null) {
+                return forced + "（手动指定 " + want + "）";
+            }
+            return "指定管理器暂不可用，内置 late-load 将继续识别：" + want;
+        }
+        /* native 阶段会优先复用 /data/local/tmp/ksud；这里不再启动额外
+         * shell 检查，避免准备阶段被无意义的状态读取拖慢。 */
+        return "ksud=延后识别（由内置 late-load 在内核执行阶段处理）";
+    }
+
+    /** 自动流程优先复用已复制的有效 ksud，避免每次提权都重新扫包/解压。 */
+    private String cachedKsud() {
+        File file = new File(KSUD);
+        if (!isElf(file)) {
+            return "";
+        }
+        String pkg = readFirstLine(new File(KSUD + ".pkg"));
+        if (!pkg.isEmpty()) {
+            lastMgr = pkg;
+        }
+        return "ksud=" + KSUD + "（沿用现有文件"
+                + (pkg.isEmpty() ? "" : "，pkg=" + pkg) + "）";
+    }
+
+    private static boolean isElf(File file) {
+        if (!file.isFile() || file.length() < 4) {
+            return false;
+        }
+        try (FileInputStream in = new FileInputStream(file)) {
+            return in.read() == 0x7f && in.read() == 'E'
+                    && in.read() == 'L' && in.read() == 'F';
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String readFirstLine(File file) {
+        if (!file.isFile()) {
+            return "";
+        }
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                new FileInputStream(file), "UTF-8"))) {
+            String line = in.readLine();
+            return line == null ? "" : line.trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     /** pm 列包并排序；prepareKsud 和管理器列表共用。 */
@@ -848,12 +946,8 @@ public class UserService extends IUserService.Stub {
     }
 
     private String ksuOverride() {
-        try {
-            String s = shell("cat " + KSU_OVERRIDE + " 2>/dev/null | head -1").trim();
-            return s.contains(".") ? s : "";
-        } catch (Throwable t) {
-            return "";
-        }
+        String s = readFirstLine(new File(KSU_OVERRIDE));
+        return s.contains(".") ? s : "";
     }
 
     /**
@@ -902,11 +996,8 @@ public class UserService extends IUserService.Stub {
 
     /** 复用已有副本（必须是真 ELF），否则从 src 复制并写包名 sidecar。 */
     private String adoptKsud(String src, String pkg, String how) {
-        String sidecar = shell("cat " + KSUD + ".pkg 2>/dev/null | head -1").trim();
-        boolean existing = new File(KSUD).isFile()
-                && "7f454c46".equals(shell("head -c 4 '" + KSUD
-                        + "' 2>/dev/null | od -An -tx1 | tr -d ' \\n'"))
-                && pkg.equals(sidecar);
+        String sidecar = readFirstLine(new File(KSUD + ".pkg"));
+        boolean existing = isElf(new File(KSUD)) && pkg.equals(sidecar);
         if (!pkg.isEmpty()) {
             lastMgr = pkg;
         }
@@ -995,7 +1086,6 @@ public class UserService extends IUserService.Stub {
             }
             try (FileOutputStream out = new FileOutputStream(target)) {
                 out.write(data);
-                out.getFD().sync();
             } catch (IOException e) {
                 last = e;
                 shell("rm -f " + CONF + " 2>&1");
@@ -1009,7 +1099,6 @@ public class UserService extends IUserService.Stub {
                 + android.os.Process.myPid() + ".conf");
         try (FileOutputStream out = new FileOutputStream(alt)) {
             out.write(data);
-            out.getFD().sync();
         }
         alt.setReadable(true, false);
         android.util.Log.w("TimerRoot", "timer.conf 不可写（" + last

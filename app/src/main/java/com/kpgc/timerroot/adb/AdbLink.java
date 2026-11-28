@@ -2,10 +2,12 @@ package com.kpgc.timerroot.adb;
 
 import android.content.Context;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
@@ -14,8 +16,6 @@ import java.util.Collections;
 import java.security.PrivateKey;
 import java.util.LinkedHashSet;
 import java.security.cert.Certificate;
-import java.util.concurrent.TimeUnit;
-
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -102,24 +102,30 @@ public final class AdbLink extends AbsAdbConnectionManager {
     private static volatile AdbMdns pairWatcher;
     private static volatile Endpoint pairSeen;
     private static volatile long pairSeenAt;
+    private static final AtomicInteger pairWatcherGeneration = new AtomicInteger();
 
     public static void startPairWatcher(Context ctx) {
         stopPairWatcher();
+        final int generation = pairWatcherGeneration.get();
         try {
             AdbMdns m = new AdbMdns(ctx.getApplicationContext(),
                     AdbMdns.SERVICE_TYPE_TLS_PAIRING, (addr, p) -> {
-                        if (p > 0) {
+                        if (generation == pairWatcherGeneration.get() && p > 0) {
                             pairSeen = new Endpoint(addr == null ? "" : addr.getHostAddress(), p);
                             pairSeenAt = System.currentTimeMillis();
                         }
                     });
-            m.start();
             pairWatcher = m;
-        } catch (Throwable ignored) {
+            m.start();
+        } catch (Throwable t) {
+            Log.w(TAG, "pair mDNS watcher failed", t);
         }
     }
 
     public static void stopPairWatcher() {
+        pairWatcherGeneration.incrementAndGet();
+        pairSeen = null;
+        pairSeenAt = 0;
         AdbMdns m = pairWatcher;
         pairWatcher = null;
         if (m != null) {
@@ -143,11 +149,14 @@ public final class AdbLink extends AbsAdbConnectionManager {
             return c;
         }
         pairSeen = null;
+        pairSeenAt = 0;
+        final int generation = pairWatcherGeneration.get();
         final CountDownLatch latch = new CountDownLatch(1);
+        AdbMdns m = null;
         try {
-            AdbMdns m = new AdbMdns(ctx.getApplicationContext(),
+            m = new AdbMdns(ctx.getApplicationContext(),
                     AdbMdns.SERVICE_TYPE_TLS_PAIRING, (addr, p) -> {
-                        if (p > 0) {
+                        if (generation == pairWatcherGeneration.get() && p > 0) {
                             pairSeen = new Endpoint(addr == null ? "" : addr.getHostAddress(), p);
                             pairSeenAt = System.currentTimeMillis();
                             latch.countDown();
@@ -155,10 +164,16 @@ public final class AdbLink extends AbsAdbConnectionManager {
                     });
             m.start();
             latch.await(seconds, TimeUnit.SECONDS);
-            m.stop();
         } catch (Throwable ignored) {
+        } finally {
+            if (m != null) {
+                try {
+                    m.stop();
+                } catch (Throwable ignored) {
+                }
+            }
         }
-        return pairSeen;
+        return generation == pairWatcherGeneration.get() ? pairSeen : null;
     }
 
     /** 3 秒内能建立 TCP 就算可达；用来把不可达的候选先筛掉，省得干等。 */
@@ -177,18 +192,23 @@ public final class AdbLink extends AbsAdbConnectionManager {
     }
 
     public String doPair(Endpoint ep, String code) {
+        if (ep == null || ep.port < 1 || ep.port > 65535) {
+            return "配对失败：配对端口必须在 1 到 65535 之间";
+        }
+        if (code == null || !code.matches("[0-9]{6}")) {
+            return "配对失败：配对码必须是 6 位数字";
+        }
         exemptHiddenApi();
         String pre = selfTest(appCtx);
 
-        // 候选：loopback 优先（快、多数 ROM 都通），再补 mDNS 报的地址。
-        // IPv6 链路本地地址没有 scope id 连不上，直接跳过。
+        // 优先使用 mDNS 给出的地址；部分 ROM 的配对服务只绑定 WLAN 地址。
         LinkedHashSet<String> hosts = new LinkedHashSet<>();
-        hosts.add("127.0.0.1");
-        if (!ep.host.isEmpty() && !ep.host.contains(":")) {
+        if (usableAddress(ep.host)) {
             hosts.add(ep.host);
         }
+        hosts.add("127.0.0.1");
         // 手动填端口时 ep.host 是空的，mDNS 也可能被 ROM 掐掉；
-        // 把本机所有非 loopback 的 IPv4 都加上，保证还有一条活路
+        // 把本机可路由的 IPv4 / IPv6 地址也加入候选。
         try {
             for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!ni.isUp() || ni.isLoopback()) {
@@ -197,6 +217,11 @@ public final class AdbLink extends AbsAdbConnectionManager {
                 for (InetAddress ia : Collections.list(ni.getInetAddresses())) {
                     if (ia instanceof Inet4Address && !ia.isLoopbackAddress()) {
                         hosts.add(ia.getHostAddress());
+                    } else if (ia instanceof Inet6Address && !ia.isLoopbackAddress()) {
+                        Inet6Address v6 = (Inet6Address) ia;
+                        if (!v6.isLinkLocalAddress() || v6.getScopeId() != 0) {
+                            hosts.add(v6.getHostAddress());
+                        }
                     }
                 }
             }
@@ -221,6 +246,23 @@ public final class AdbLink extends AbsAdbConnectionManager {
         }
         return "配对失败：adbd 拒绝了这次配对（码错/超时/端口不对）\n"
                 + "尝试 " + tried + "\n自检 " + pre;
+    }
+
+    private static boolean usableAddress(String host) {
+        if (host == null || host.isEmpty()) {
+            return false;
+        }
+        if (!host.contains(":")) {
+            return true;
+        }
+        if (host.contains("%")) {
+            return true;
+        }
+        try {
+            return !InetAddress.getByName(host).isLinkLocalAddress();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
@@ -318,10 +360,150 @@ public final class AdbLink extends AbsAdbConnectionManager {
         return "连接失败：没发现无线调试服务（确认开发者选项里的无线调试已打开）";
     }
 
+    /** 限时版：预准备和状态探测不应该各等 15 秒。 */
+    public String doConnect(long timeoutMs) {
+        try {
+            if (connectTls(appCtx, timeoutMs)) {
+                return "已连接（无线调试 TLS，mDNS 发现，" + timeoutMs + " ms 上限）";
+            }
+        } catch (Throwable t) {
+            return "连接失败：" + t;
+        }
+        return "连接失败：没发现无线调试服务（确认开发者选项里的无线调试已打开）";
+    }
+
     public boolean ready() {
         try {
             return isConnected();
         } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 上次成功的无线调试连接端点（端口重启后会变，但多数情况下同一开机周期内可复用）。 */
+    private static volatile String lastConnectHost;
+    private static volatile int lastConnectPort;
+    private static final String PREF_HOST = "adb_last_host";
+    private static final String PREF_PORT = "adb_last_port";
+
+    /** connectTls/autoConnect 成功后调用；同时写进 SharedPreferences，重启后仍能先试老端口。 */
+    public static void rememberEndpoint(Context ctx, String host, int port) {
+        if (host == null || host.isEmpty() || port <= 0) {
+            return;
+        }
+        lastConnectHost = host;
+        lastConnectPort = port;
+        try {
+            ctx.getSharedPreferences("timer", Context.MODE_PRIVATE).edit()
+                    .putString(PREF_HOST, host).putInt(PREF_PORT, port).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 本机是否配对过（有缓存端点）。没配对过就别自动去 mDNS 发现，否则每次启动白等几秒。 */
+    public static boolean hasCachedEndpoint(Context ctx) {
+        try {
+            String host = ctx.getSharedPreferences("timer", Context.MODE_PRIVATE)
+                    .getString(PREF_HOST, "");
+            return host != null && !host.isEmpty();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 最近一次成功的连接端口（0 = 没缓存），日志用。 */
+    public static int cachedPort() {
+        return lastConnectPort;
+    }
+
+    private void loadCachedEndpoint() {
+        if (lastConnectHost != null && lastConnectPort > 0) {
+            return;
+        }
+        try {
+            android.content.SharedPreferences prefs =
+                    appCtx.getSharedPreferences("timer", Context.MODE_PRIVATE);
+            String host = prefs.getString(PREF_HOST, "");
+            int port = prefs.getInt(PREF_PORT, 0);
+            if (host != null && !host.isEmpty() && port > 0) {
+                lastConnectHost = host;
+                lastConnectPort = port;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** mDNS 发现成功后从连接对象取实际端点（mHost / mPort 是私有字段，走反射读）。 */
+    private void captureDiscoveredEndpoint() {
+        try {
+            io.github.muntashirakon.adb.AdbConnection conn = getAdbConnection();
+            if (conn == null) {
+                return;
+            }
+            java.lang.reflect.Field fh = conn.getClass().getDeclaredField("mHost");
+            java.lang.reflect.Field fp = conn.getClass().getDeclaredField("mPort");
+            fh.setAccessible(true);
+            fp.setAccessible(true);
+            Object h = fh.get(conn);
+            Object p = fp.get(conn);
+            if (h instanceof String && p instanceof Integer) {
+                rememberEndpoint(appCtx, (String) h, (Integer) p);
+                Log.i(TAG, "remembered endpoint " + h + ":" + p);
+            }
+        } catch (Throwable t) {
+            Log.i(TAG, "capture endpoint unavailable: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 快速连接：先试上次成功的 host:port 直连（一次 TLS 握手，~100ms），
+     * 失败或被拒才开始 mDNS 发现（NsdManager 注册+解析，通常 1–3s）。
+     *
+     * 无线调试端口在同一开机周期内通常不变，重启后才会换，
+     * 所以“先探老端口”比“每次都重新发现”快一个量级。
+     */
+    public String fastConnect(long totalTimeoutMs) {
+        loadCachedEndpoint();
+        final long deadline = SystemClock.elapsedRealtime() + totalTimeoutMs;
+        long t0 = SystemClock.elapsedRealtime();
+        String host = lastConnectHost;
+        int port = lastConnectPort;
+        if (host != null && port > 0) {
+            try {
+                boolean ok = connect(host, port);
+                long ms = SystemClock.elapsedRealtime() - t0;
+                Log.i(TAG, "fast connect cached=" + host + ":" + port + " ok=" + ok
+                        + " elapsedMs=" + ms);
+                if (ok) {
+                    return "已连接（缓存端口 " + host + ":" + port + "，" + ms + " ms）";
+                }
+            } catch (Throwable t) {
+                Log.i(TAG, "fast connect cached failed elapsedMs="
+                        + (SystemClock.elapsedRealtime() - t0) + " err=" + t);
+            }
+            try {
+                disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+        long left = Math.max(2000, deadline - SystemClock.elapsedRealtime());
+        String result = doConnect(left);
+        if (result.startsWith("已连接")) {
+            captureDiscoveredEndpoint();
+        }
+        return result;
+    }
+
+    public boolean shellReady() {
+        if (!ready()) {
+            return false;
+        }
+        // 复用链路直接下发 shell 流，不走 exec() 的阻塞式输出收集；
+        // 主机侧 exec() 遇到常驻子进程会一直读到超时才返回（见 exec）。
+        try {
+            return openStream("shell:echo __TIMERROOT_ADB_READY__") != null;
+        } catch (Throwable t) {
+            Log.w(TAG, "shellReady probe failed", t);
             return false;
         }
     }
@@ -338,6 +520,7 @@ public final class AdbLink extends AbsAdbConnectionManager {
      * 攻击本身是 setsid 起的，跟这条流无关。
      */
     public String exec(String cmd, int timeoutSec) {
+        final long startedAt = SystemClock.elapsedRealtime();
         AdbStream stream = null;
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
         try {
@@ -357,6 +540,9 @@ public final class AdbLink extends AbsAdbConnectionManager {
             reader.start();
             reader.join(Math.max(1, timeoutSec) * 1000L);
         } catch (Throwable t) {
+            long elapsedMs = SystemClock.elapsedRealtime() - startedAt;
+            Log.w(TAG, "shell exec failed elapsedMs=" + elapsedMs + " timeoutSec=" + timeoutSec
+                    + " command=" + abbreviate(cmd, 180), t);
             return "ADB_ERROR:" + t;
         } finally {
             if (stream != null) {
@@ -367,9 +553,24 @@ public final class AdbLink extends AbsAdbConnectionManager {
             }
         }
         try {
-            return out.toString("UTF-8");
+            String result = out.toString("UTF-8");
+            long elapsedMs = SystemClock.elapsedRealtime() - startedAt;
+            Log.i(TAG, "shell exec elapsedMs=" + elapsedMs + " timeoutSec=" + timeoutSec
+                    + " command=" + abbreviate(cmd, 180) + " resultBytes=" + out.size()
+                    + " result=" + abbreviate(result.replace('\n', ' '), 240));
+            return result;
         } catch (Throwable t) {
+            Log.w(TAG, "shell exec decode failed elapsedMs="
+                    + (SystemClock.elapsedRealtime() - startedAt) + " command=" + abbreviate(cmd, 180), t);
             return "";
         }
+    }
+
+    private static String abbreviate(String value, int maxLength) {
+        if (value == null) {
+            return "<null>";
+        }
+        String flat = value.replace('\r', ' ').replace('\n', ' ');
+        return flat.length() <= maxLength ? flat : flat.substring(0, maxLength) + "...";
     }
 }

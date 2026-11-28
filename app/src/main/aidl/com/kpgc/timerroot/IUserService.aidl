@@ -20,4 +20,8 @@ interface IUserService {
     String setKsuManager(String pkg) = 16;
     /** "1" = 强制走 vivo 收尾、"0" = 强制跳过、其它 = 由 conf 决定 */
     String setVivoMode(String mode) = 17;
+    /** 只做一次快速 su -c id，供提权结果页使用。 */
+    String suQuickCheck() = 18;
+    /** 只读取日志尾部，避免轮询时反复传输整份日志。 */
+    String readLogTail() = 19;
 }
