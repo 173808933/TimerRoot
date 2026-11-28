@@ -863,6 +863,8 @@ public class MainActivity extends Activity {
         LinearLayout diag = new LinearLayout(this);
         diag.setOrientation(LinearLayout.HORIZONTAL);
         diag.addView(toolPill(R.string.tool_prepare, v -> prepare()), rowParams());
+        diag.addView(spacerX(8));
+        diag.addView(toolPill(R.string.tool_clean, v -> cleanupTemp()), rowParams());
         card.addView(diag);
         card.addView(spacer(12));
 
@@ -2939,6 +2941,36 @@ public class MainActivity extends Activity {
             return;
         }
         prepareInternal(true);
+    }
+
+    /**
+     * 手动清理 /data/local/tmp 下的临时残留。
+     *
+     * install() 入口已自动清一次，但那只在"准备"时生效；如果某个 timer.new
+     * 属主是 root 或 SELinux 上下文不对，App 删不掉，需要用户主动触发并看到
+     * 究竟是哪个文件名被挡住了。
+     */
+    private void cleanupTemp() {
+        if (service == null) {
+            toast("服务未连接，先点「开始提权」或「重新准备」");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("清理临时文件？")
+                .setMessage("/data/local/tmp 下的 timer.new、timer.new.<pid>、"
+                        + "timer.<pid>.conf 会被删除。\n\n"
+                        + "不会动 timer、timer.conf、运行日志和导入的 conf。")
+                .setPositiveButton("清理", (d, w) -> {
+                    try {
+                        String r = service.cleanupTemp();
+                        addLog("清理：" + r);
+                        toast(r);
+                    } catch (Throwable t) {
+                        toast("清理失败：" + t);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void toast(String text) {

@@ -25,7 +25,7 @@ import java.util.zip.ZipFile;
 public class UserService extends IUserService.Stub {
 
     /** 服务端版本标记：用来判断当前跑的 UserService 是不是新装的那份。 */
-    private static final String BUILD = "0.84";
+    private static final String BUILD = "0.91";
     private static final String PKG = "com.kpgc.timerroot";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
@@ -83,6 +83,10 @@ public class UserService extends IUserService.Stub {
     @Override
     public String install(String apk) {
         try {
+            // 准备阶段的必要前置：先清自己上次留下的临时文件。
+            // 不清的话，timer.new 一旦被别的身份占用，本次写入就是 EACCES。
+            // 这里不删 timer.log，用户还要看"上次运行日志"。
+            cleanStaleTemp();
             String release = execOut("uname -r").trim();
             String confPicked = null;
             try (ZipFile zf = new ZipFile(apk)) {
@@ -90,15 +94,11 @@ public class UserService extends IUserService.Stub {
                 if (entry == null) {
                     return "assets/timer not found in " + apk;
                 }
-                String tmp = BIN + ".new";
-                try (InputStream in = zf.getInputStream(entry);
-                     FileOutputStream out = new FileOutputStream(tmp)) {
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                    }
+                byte[] binData;
+                try (InputStream in = zf.getInputStream(entry)) {
+                    binData = readBytes(in);
                 }
+                String tmp = writeBinaryRobust(binData);
                 // The old binary may still be mapped by a parked process; rename
                 // over it instead of writing in place (ETXTBSY).
                 Process move = Runtime.getRuntime().exec(new String[]{"/system/bin/sh",
@@ -1102,6 +1102,140 @@ public class UserService extends IUserService.Stub {
         }
         alt.setReadable(true, false);
         android.util.Log.w("TimerRoot", "timer.conf 不可写（" + last
+                + "），改用 " + alt);
+        return alt.getAbsolutePath();
+    }
+
+    /**
+     * 判断某个 /data/local/tmp 下的文件名是否属于"本工具可清的临时残留"。
+     *
+     * 只认三类：
+     *   timer.new              本次马上要重写的目标
+     *   timer.new.<pid>        上次写不进去时回退用的唯一名
+     *   timer.<pid>.conf       上次回退用的 conf 副本（当前进程自己那份除外）
+     *
+     * 明确不动：timer（还要按固定路径调用）、timer.conf（当前有效）、
+     * timer.log（用户要看上次日志）、conf.d（用户导入的配置）、ksud*（late-load 要用）。
+     */
+    private boolean isTempArtifact(String name) {
+        if ("timer.new".equals(name)) {
+            return true;
+        }
+        if (name.startsWith("timer.new.")) {
+            return true;
+        }
+        if (name.startsWith("timer.") && name.endsWith(".conf")) {
+            String mid = name.substring("timer.".length(), name.length() - ".conf".length());
+            if (!mid.matches("\\d+")) {
+                return false;
+            }
+            try {
+                return Integer.parseInt(mid) != android.os.Process.myPid();
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 准备阶段的前置清理：把会绊住本次写入的残留删掉。
+     *
+     * 时机必须在这里（install 入口）而不是 App 启动时：启动时还没拿到 shell
+     * 身份，删不掉 root 属主的文件，而且会毁掉"上次运行日志"。
+     */
+    private void cleanStaleTemp() {
+        File[] list = new File("/data/local/tmp").listFiles();
+        if (list == null) {
+            return;
+        }
+        for (File f : list) {
+            if (!isTempArtifact(f.getName())) {
+                continue;
+            }
+            if (!f.delete()) {
+                shell("rm -f '" + f.getAbsolutePath() + "' 2>&1");
+            }
+            if (f.exists()) {
+                android.util.Log.w("TimerRoot", "清理失败（可能属主是 root）：" + f);
+            }
+        }
+    }
+
+    @Override
+    public String cleanupTemp() {
+        File[] list = new File("/data/local/tmp").listFiles();
+        if (list == null) {
+            return "无法读取 /data/local/tmp";
+        }
+        int gone = 0;
+        int stuck = 0;
+        long freed = 0;
+        StringBuilder stuckNames = new StringBuilder();
+        for (File f : list) {
+            if (!isTempArtifact(f.getName())) {
+                continue;
+            }
+            long len = f.length();
+            if (!f.delete()) {
+                shell("rm -f '" + f.getAbsolutePath() + "' 2>&1");
+            }
+            if (f.exists()) {
+                stuck++;
+                stuckNames.append(' ').append(f.getName());
+            } else {
+                gone++;
+                freed += len;
+            }
+        }
+        String size = freed >= 1024 * 1024
+                ? String.format(java.util.Locale.US, "%.1f MB", freed / 1048576.0)
+                : (freed / 1024) + " KB";
+        if (gone == 0 && stuck == 0) {
+            return "没有需要清理的临时文件";
+        }
+        String tail = stuck == 0
+                ? ""
+                : "；" + stuck + " 个删不掉（需 root）：" + stuckNames;
+        return "已清理 " + gone + " 个，释放 " + size + tail;
+    }
+
+    /**
+     * 把 exploit 二进制落到 /data/local/tmp，返回实际写入的路径。
+     *
+     * 不能写死 timer.new：/data/local/tmp 是全局目录，它可能被别的身份
+     * （上次 root 会话、旧版本残留、restorecon 改过上下文）占着，shell 打开
+     * 就是 `open failed: EACCES`，而目录本身是可写的。所以先删，删不掉再
+     * sh -c rm -f，仍失败就退到带 pid 的唯一名。调用方负责 chmod + mv。
+     */
+    private String writeBinaryRobust(byte[] data) throws IOException {
+        IOException last = null;
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            File target = new File(BIN + ".new");
+
+            if (target.exists()) {
+                if (!target.delete()) {
+                    shell("rm -f " + BIN + ".new 2>&1");
+                }
+            }
+            try (FileOutputStream out = new FileOutputStream(target)) {
+                out.write(data);
+                out.getFD().sync();
+            } catch (IOException e) {
+                last = e;
+                shell("rm -f " + BIN + ".new 2>&1");
+                continue;
+            }
+            return target.getAbsolutePath();
+        }
+
+        File alt = new File(BIN + ".new." + android.os.Process.myPid());
+        try (FileOutputStream out = new FileOutputStream(alt)) {
+            out.write(data);
+            out.getFD().sync();
+        }
+        android.util.Log.w("TimerRoot", BIN + ".new 不可写（" + last
                 + "），改用 " + alt);
         return alt.getAbsolutePath();
     }
