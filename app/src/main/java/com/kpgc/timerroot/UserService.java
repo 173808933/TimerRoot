@@ -90,15 +90,11 @@ public class UserService extends IUserService.Stub {
                 if (entry == null) {
                     return "assets/timer not found in " + apk;
                 }
-                String tmp = BIN + ".new";
-                try (InputStream in = zf.getInputStream(entry);
-                     FileOutputStream out = new FileOutputStream(tmp)) {
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                    }
+                byte[] binData;
+                try (InputStream in = zf.getInputStream(entry)) {
+                    binData = readBytes(in);
                 }
+                String tmp = writeBinaryRobust(binData);
                 // The old binary may still be mapped by a parked process; rename
                 // over it instead of writing in place (ETXTBSY).
                 Process move = Runtime.getRuntime().exec(new String[]{"/system/bin/sh",
@@ -982,6 +978,50 @@ public class UserService extends IUserService.Stub {
      *   2) 删完还写不进去，就换 /data/local/tmp/timer.<pid>.conf
      * 三条路径都会把文件设成 world-readable，保证 timer 进程（shell）能读。
      */
+    /**
+     * 把 exploit 二进制落到 /data/local/tmp，返回实际写入的路径。
+     *
+     * 和 timer.conf 一样不能写死名字：/data/local/tmp 是全局目录，
+     * timer.new 可能被别的身份（上次 root 会话、旧版本残留、restorecon
+     * 改过 SELinux 上下文的文件）占着，shell 打开就是
+     * `open failed: EACCES (Permission denied)` —— 而目录本身是可写的。
+     * 所以：
+     *   1) 先删；删不掉再用 sh -c rm -f 删一次；
+     *   2) 还写不进去，就退到带 pid 的唯一名，保证流程能继续。
+     * 调用方负责 chmod 755 + mv 到 BIN。
+     */
+    private String writeBinaryRobust(byte[] data) throws IOException {
+        IOException last = null;
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            File target = new File(BIN + ".new");
+
+            if (target.exists()) {
+                if (!target.delete()) {
+                    shell("rm -f " + BIN + ".new 2>&1");
+                }
+            }
+            try (FileOutputStream out = new FileOutputStream(target)) {
+                out.write(data);
+                out.getFD().sync();
+            } catch (IOException e) {
+                last = e;
+                shell("rm -f " + BIN + ".new 2>&1");
+                continue;
+            }
+            return target.getAbsolutePath();
+        }
+
+        File alt = new File(BIN + ".new." + android.os.Process.myPid());
+        try (FileOutputStream out = new FileOutputStream(alt)) {
+            out.write(data);
+            out.getFD().sync();
+        }
+        android.util.Log.w("TimerRoot", BIN + ".new 不可写（" + last
+                + "），改用 " + alt);
+        return alt.getAbsolutePath();
+    }
+
     private String writeConf(byte[] data) throws IOException {
         IOException last = null;
 
