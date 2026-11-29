@@ -25,7 +25,7 @@ import java.util.zip.ZipFile;
 public class UserService extends IUserService.Stub {
 
     /** 服务端版本标记：用来判断当前跑的 UserService 是不是新装的那份。 */
-    private static final String BUILD = "0.91";
+    private static final String BUILD = "0.92";
     private static final String PKG = "com.kpgc.timerroot";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
@@ -1125,7 +1125,19 @@ public class UserService extends IUserService.Stub {
             return true;
         }
         if (name.startsWith("timer.") && name.endsWith(".conf")) {
-            String mid = name.substring("timer.".length(), name.length() - ".conf".length());
+            /*
+             * 注意 "timer.conf" 本身也满足上面两个条件，但它是**当前正在用的
+             * conf**，不是残留。它长 10 个字符，减掉前缀 6 和后缀 5 之后是
+             * substr(6, 5) —— 直接抛 StringIndexOutOfBoundsException
+             * (begin 6, end 5, length 10)，把整个 install() 带崩。
+             * 所以必须先判长度。
+             */
+            int from = "timer.".length();
+            int to = name.length() - ".conf".length();
+            if (to <= from) {
+                return false;
+            }
+            String mid = name.substring(from, to);
             if (!mid.matches("\\d+")) {
                 return false;
             }
