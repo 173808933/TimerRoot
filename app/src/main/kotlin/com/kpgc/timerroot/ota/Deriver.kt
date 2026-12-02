@@ -46,6 +46,11 @@ object Deriver {
         val ts = so.taskStruct ?: return "ERR: BTF 里没有 task_struct"
         val cred = so.cred ?: return "ERR: BTF 里没有 cred"
         val sites = info.sites ?: return "ERR: call site 扫描失败" + tail(info.notes)
+        if (!sites.symbolsAligned) {
+            return "ERR: 该内核的符号表解不出来（关键函数没落在函数头上，kallsyms 布局不受支持），" +
+                    "无法安全推导。强行用会造成偏移错误 → 内核 panic。\n" +
+                    "可改用「导入配置」：在已跑通的同版本机器上导出 conf 再导入。" + tail(info.notes)
+        }
         val timer = sites.timerLink
             ?: return "ERR: 没扫到 do_timer_create 里的 kmem_cache_alloc"
         val task = sites.taskAllocLink

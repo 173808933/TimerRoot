@@ -105,6 +105,12 @@ class BootImageParser {
         val patched: Boolean?,
         /** taskAllocLink 是从哪个函数扫出来的（诊断用：copy_process / dup_task_struct …） */
         val taskAllocFunc: String? = null,
+        /**
+         * 符号表与镜像是否对得上（关键函数必须落在 paciasp/bti 上）。
+         * false = kallsyms 解码与本镜像布局不符，此时所有 link 都不可信，
+         * 绝不能拿去生成 conf —— 偏移错了是直接 panic，不是"大概能用"。
+         */
+        val symbolsAligned: Boolean = true,
     )
 
     data class StructOffsets(
@@ -267,6 +273,38 @@ class BootImageParser {
                 return Triple(f, hit.first, hit.second)
             }
             return null
+        }
+
+        // 符号落点校验：关键函数必须落在函数头（paciasp / bti）上。
+        // 6.6 部分构建的 kallsyms 布局与本工具的解析假设不符，解出的地址会整体
+        // 落在函数中间（实测 6.6.118：copy_process 偏 0x1bc、prepare_creds 偏 0x180）。
+        // 这种镜像上扫出来的 link 全部不可信，必须整体放弃，而不是"扫不到就算了"。
+        fun landsOnPrologue(func: String): Boolean? {
+            val a = symbols[func] ?: return null
+            val off = a - base
+            if (off < 0 || off + 4 > image.size) return null
+            val o = off.toInt()
+            val w = (image[o].toLong() and 0xFF) or
+                    ((image[o + 1].toLong() and 0xFF) shl 8) or
+                    ((image[o + 2].toLong() and 0xFF) shl 16) or
+                    ((image[o + 3].toLong() and 0xFF) shl 24)
+            return w == 0xd503233fL || w == 0xd503245fL
+        }
+
+        var landed = 0
+        var probed = 0
+        for (f in listOf("begin_new_exec", "do_timer_create", "prepare_creds", "copy_process")) {
+            when (landsOnPrologue(f)) {
+                true -> { landed++; probed++ }
+                false -> probed++
+                null -> {}
+            }
+        }
+        if (probed > 0 && landed == 0) {
+            return SiteScan(
+                timerLink = null, credLink = null, taskAllocLink = null,
+                patched = null, taskAllocFunc = null, symbolsAligned = false,
+            )
         }
 
         val timer = firstBl("do_timer_create") { it.contains("kmem_cache_alloc") }
