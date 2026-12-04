@@ -520,6 +520,14 @@ public final class AdbLink extends AbsAdbConnectionManager {
      * 攻击本身是 setsid 起的，跟这条流无关。
      */
     public String exec(String cmd, int timeoutSec) {
+        return exec(cmd, timeoutSec, null);
+    }
+
+    /**
+     * 收到完整结束标记后即停止读取，避免部分 ROM 上 shell stream 不及时 EOF
+     * 导致 reader.join 一直等到 timeoutSec。
+     */
+    public String exec(String cmd, int timeoutSec, String completionMarker) {
         final long startedAt = SystemClock.elapsedRealtime();
         AdbStream stream = null;
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -532,6 +540,10 @@ public final class AdbLink extends AbsAdbConnectionManager {
                     int n;
                     while ((n = s.read(buf, 0, buf.length)) > 0) {
                         out.write(buf, 0, n);
+                        if (completionMarker != null && !completionMarker.isEmpty()
+                                && out.toString("UTF-8").contains(completionMarker)) {
+                            break;
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
