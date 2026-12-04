@@ -87,7 +87,7 @@ public final class AdbFlow {
             long localMs = SystemClock.elapsedRealtime() - t0;
 
             // 一条命令：校验远端是否已就位 → 不一致才 cp → 取 release / conf / 备份结果。
-            String result = link.exec(staged, 12);
+            String result = link.exec(staged, 12, "::BEGIN:END::");
             long totalMs = SystemClock.elapsedRealtime() - t0;
             String rel = seg(result, "REL");
             String confPath = seg(result, "CONF");
