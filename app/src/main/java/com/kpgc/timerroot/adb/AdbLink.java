@@ -456,41 +456,19 @@ public final class AdbLink extends AbsAdbConnectionManager {
     }
 
     /**
-     * 快速连接：先试上次成功的 host:port 直连（一次 TLS 握手，~100ms），
-     * 失败或被拒才开始 mDNS 发现（NsdManager 注册+解析，通常 1–3s）。
+     * 快速连接：直接启动 _adb-tls-connect._tcp 的 mDNS 发现并做 TLS 握手。
      *
-     * 无线调试端口在同一开机周期内通常不变，重启后才会换，
-     * 所以“先探老端口”比“每次都重新发现”快一个量级。
+     * 不能用 connect(host, port) 探测缓存端口：LibADB 该方法建立的是明文 ADB，
+     * Android 11+ 无线调试端口要求 TLS；先探明文端口只会白白增加失败往返。
      */
     public String fastConnect(long totalTimeoutMs) {
-        loadCachedEndpoint();
-        final long deadline = SystemClock.elapsedRealtime() + totalTimeoutMs;
         long t0 = SystemClock.elapsedRealtime();
-        String host = lastConnectHost;
-        int port = lastConnectPort;
-        if (host != null && port > 0) {
-            try {
-                boolean ok = connect(host, port);
-                long ms = SystemClock.elapsedRealtime() - t0;
-                Log.i(TAG, "fast connect cached=" + host + ":" + port + " ok=" + ok
-                        + " elapsedMs=" + ms);
-                if (ok) {
-                    return "已连接（缓存端口 " + host + ":" + port + "，" + ms + " ms）";
-                }
-            } catch (Throwable t) {
-                Log.i(TAG, "fast connect cached failed elapsedMs="
-                        + (SystemClock.elapsedRealtime() - t0) + " err=" + t);
-            }
-            try {
-                disconnect();
-            } catch (Throwable ignored) {
-            }
-        }
-        long left = Math.max(2000, deadline - SystemClock.elapsedRealtime());
-        String result = doConnect(left);
+        String result = doConnect(totalTimeoutMs);
         if (result.startsWith("已连接")) {
             captureDiscoveredEndpoint();
         }
+        Log.i(TAG, "fast TLS/mDNS connect elapsedMs="
+                + (SystemClock.elapsedRealtime() - t0) + " result=" + result);
         return result;
     }
 
@@ -500,11 +478,20 @@ public final class AdbLink extends AbsAdbConnectionManager {
         }
         // 复用链路直接下发 shell 流，不走 exec() 的阻塞式输出收集；
         // 主机侧 exec() 遇到常驻子进程会一直读到超时才返回（见 exec）。
+        AdbStream probe = null;
         try {
-            return openStream("shell:echo __TIMERROOT_ADB_READY__") != null;
+            probe = openStream("shell:echo __TIMERROOT_ADB_READY__");
+            return probe != null;
         } catch (Throwable t) {
             Log.w(TAG, "shellReady probe failed", t);
             return false;
+        } finally {
+            if (probe != null) {
+                try {
+                    probe.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

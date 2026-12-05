@@ -24,6 +24,7 @@ public final class AdbFlow {
     }
 
     private static final String TMP = "/data/local/tmp";
+    private static final String LOG_READ_END = "__TR_TIMER_LOG_READ_END__";
     private static final String KSUD = TMP + "/ksud";
     private static final String KSUD_OVERRIDE = TMP + "/ksud.pkg.override";
     private static final String[] KSU_PACKAGES = {
@@ -93,7 +94,8 @@ public final class AdbFlow {
             String confPath = seg(result, "CONF");
             String deploy = seg(result, "DEPLOY");
             boolean deployed = deploy.contains("TIMER_REUSE") || deploy.contains("TIMER_COPIED")
-                    || deploy.contains("CONF_REUSE") || deploy.contains("CONF_COPIED");
+                    || deploy.contains("CONF_REUSE") || deploy.contains("CONF_COPIED")
+                    || deploy.contains("CONF_MATCH_COPIED");
             boolean reused = deploy.contains("TIMER_REUSE") && deploy.contains("CONF_REUSE");
             addLog(sink, "[adb][prepare] oneShot elapsed_ms=" + totalMs
                     + " local_ms=" + localMs + " reply_bytes=" + result.length()
@@ -117,15 +119,6 @@ public final class AdbFlow {
             if (!confPath.isEmpty()) {
                 // 远端 conf.d 里有 release 完全匹配的那份，优先用它（旧实现同样口径）。
                 addLog(sink, "[adb] conf=" + confPath + "（外部导入）");
-                if (deploy.contains("CONF_COPIED")) {
-                    // 本次用应用导入的 conf 覆盖了远端 timer.conf，但那不是外部匹配那份：改回来。
-                    String fix = link.exec("cp " + quote(confPath) + " " + TMP
-                            + "/timer.conf.new && chmod 644 " + TMP
-                            + "/timer.conf.new && mv -f " + TMP
-                            + "/timer.conf.new " + TMP + "/timer.conf && echo CONF_OK", 8);
-                    addLog(sink, "[adb] 远端 timer.conf 已改回外部匹配那份："
-                            + (fix.contains("CONF_OK") ? "ok" : fix.trim()));
-                }
                 conf = readBytes(new File(confPath));
             }
             if (confPath.isEmpty()) {
@@ -172,7 +165,8 @@ public final class AdbFlow {
         return "REL=$(uname -r); "
                 + "echo '::BEGIN:REL::'; echo \"$REL\"; "
                 + "echo '::BEGIN:CONF::'; "
-                + "grep -l 'release *= *\"'\"$REL\"'\"' /data/local/tmp/conf.d/*.conf 2>/dev/null | head -1; "
+                + "MATCH_CONF=$(grep -l 'release *= *\"'\"$REL\"'\"' /data/local/tmp/conf.d/*.conf 2>/dev/null | head -1); "
+                + "echo \"$MATCH_CONF\"; "
                 + "echo '::BEGIN:BACKUP::'; "
                 + "if [ -s " + TMP + "/timer.log ]; then "
                 + "toybox timeout 1 tail -c 262144 " + TMP + "/timer.log > "
@@ -187,7 +181,10 @@ public final class AdbFlow {
                 + (haveLocalConf
                 ? "NEED_C=1; "
                 + "if [ -s \"$C\" ] && cmp -s " + quote(fc.getAbsolutePath()) + " \"$C\"; then"
-                + " NEED_C=0; fi;"
+                + " NEED_C=0; elif [ -n \"$MATCH_CONF\" ]; then "
+                + "if [ -s \"$C\" ] && cmp -s \"$MATCH_CONF\" \"$C\"; then NEED_C=0; "
+                + "else cp \"$MATCH_CONF\" \"$C.new\" && chmod 644 \"$C.new\" "
+                + "&& mv -f \"$C.new\" \"$C\" && NEED_C=2; fi; fi;"
                 : "NEED_C=0;")
                 + " "
                 + "if [ $NEED_T = 0 ]; then echo TIMER_REUSE; else "
@@ -195,7 +192,9 @@ public final class AdbFlow {
                 + " && chmod 755 " + TMP + "/timer.new"
                 + " && mv -f " + TMP + "/timer.new " + TMP + "/timer"
                 + " && echo TIMER_COPIED; fi; "
-                + "if [ " + (haveLocalConf ? "$NEED_C" : "0") + " = 0 ]; then echo CONF_REUSE; else "
+                + "if [ " + (haveLocalConf ? "$NEED_C" : "0") + " = 0 ]; then echo CONF_REUSE; "
+                + (haveLocalConf ? "elif [ $NEED_C = 2 ]; then echo CONF_MATCH_COPIED; " : "")
+                + "else "
                 + "cp " + quote(fc.getAbsolutePath()) + " " + TMP + "/timer.conf.new"
                 + " && chmod 644 " + TMP + "/timer.conf.new"
                 + " && mv -f " + TMP + "/timer.conf.new " + TMP + "/timer.conf"
@@ -377,7 +376,9 @@ public final class AdbFlow {
                 Thread.sleep(interval);
                 interval = Math.min(400, interval + 50);
                 polls++;
-                String probe = link.exec("tail -c 32768 " + TMP + "/timer.log 2>/dev/null", 5);
+                String probe = link.exec("tail -c 32768 " + TMP + "/timer.log 2>/dev/null"
+                        + "; echo " + LOG_READ_END, 5, LOG_READ_END);
+                probe = stripLogReadEnd(probe);
                 if (!probe.isEmpty() && !probe.equals(log)) {
                     String delta = logDelta(log, probe).trim();
                     if (!delta.isEmpty()) {
@@ -413,10 +414,11 @@ public final class AdbFlow {
             }
             addLog(sink, "[adb][timing] poll done elapsed_ms="
                     + (SystemClock.elapsedRealtime() - pollT0) + " polls=" + polls
-                    + " interval_ms=[150..400] marker="
+                    + " interval_ms=[150..400] read_end_marker=1 marker="
                     + (terminalMarker.isEmpty() ? "none" : terminalMarker));
             String finalLog = link.exec("tail -c 131072 " + TMP
-                    + "/timer.log 2>/dev/null", 2);
+                    + "/timer.log 2>/dev/null; echo " + LOG_READ_END, 2, LOG_READ_END);
+            finalLog = stripLogReadEnd(finalLog);
             if (!finalLog.isEmpty()) {
                 log = finalLog;
             }
@@ -1014,7 +1016,8 @@ public final class AdbFlow {
                 + "echo OVERRIDE; cat " + KSUD_OVERRIDE
                 + "; elif [ -s " + KSUD + " ] && [ -x " + KSUD + " ]; then "
                 + "echo CACHE; cat " + KSUD + ".pkg 2>/dev/null; "
-                + "else echo DEFER; fi", 3);
+                + "else echo DEFER; fi; echo __TR_KSUD_CHECK_END__",
+                3, "__TR_KSUD_CHECK_END__");
         String[] rows = state.split("\\n", 2);
         String kind = rows.length == 0 ? "" : rows[0].trim();
         if ("OVERRIDE".equals(kind)) {
@@ -1209,6 +1212,14 @@ public final class AdbFlow {
             return current.substring(offset + probeLength);
         }
         return current;
+    }
+
+    private static String stripLogReadEnd(String output) {
+        if (output == null || output.isEmpty()) {
+            return "";
+        }
+        int marker = output.lastIndexOf(LOG_READ_END);
+        return marker < 0 ? output : output.substring(0, marker);
     }
 
     private static String vivoEnv(String mode) {

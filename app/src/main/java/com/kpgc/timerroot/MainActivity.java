@@ -12,7 +12,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.content.Intent;
 import android.database.Cursor;
+import android.database.ContentObserver;
 import android.net.Uri;
+import android.provider.Settings;
 import android.provider.OpenableColumns;
 import android.os.Bundle;
 import android.os.Handler;
@@ -57,6 +59,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import rikka.shizuku.Shizuku;
 
@@ -120,9 +123,36 @@ public class MainActivity extends Activity {
     private boolean adbWirelessHintActive;
     private volatile boolean adbInfoLoading;
     private final AtomicInteger adbStatusGeneration = new AtomicInteger();
+    private final AtomicBoolean adbStatusProbeInFlight = new AtomicBoolean();
+    private final AtomicBoolean adbStatusProbeRerunRequested = new AtomicBoolean();
+    /** 系统无线调试刚打开时，即使此前没有成功端点缓存，也立即尝试 TLS/mDNS。 */
+    private final AtomicBoolean adbImmediateConnectRequested = new AtomicBoolean();
+    private volatile long adbLastSuccessfulProbeAt;
     /** 本次无线调试引导走到了哪一级：wireless/devfragment/developer/settings/none。 */
     private volatile String adbGuideLevel = "";
     private volatile String adbGuideText = "";
+    private static final String ADB_WIFI_ENABLED_SETTING = "adb_wifi_enabled";
+    private volatile boolean adbToggleReturnArmed;
+    private int adbToggleSettingBeforeGuide;
+    private long adbToggleReturnDeadline;
+    private ContentObserver adbToggleObserver;
+    private final Runnable adbTogglePoll = new Runnable() {
+        @Override
+        public void run() {
+            if (!adbToggleReturnArmed) {
+                return;
+            }
+            if (SystemClock.elapsedRealtime() >= adbToggleReturnDeadline) {
+                disarmWirelessToggleReturn();
+                addLog("[adb] wireless toggle observer expired");
+                return;
+            }
+            checkWirelessToggleAndReturn("poll");
+            if (adbToggleReturnArmed) {
+                ui.postDelayed(this, 200);
+            }
+        }
+    };
     private boolean adbGuidePulseOn;
     private LinearLayout guideHLayout;
     private View guideHBullet;
@@ -301,26 +331,6 @@ public class MainActivity extends Activity {
         ui.postDelayed(this::requestNotifPermissionOnLaunch, 400);
         // 启动即预准备：ADB 模式下一进应用就在后台部署 timer/conf，点一键 root 时直接复用。
         ui.postDelayed(this::startPrewarmIfPossible, 800);
-        // 作者信息，每次启动弹一次
-        ui.postDelayed(this::showAboutOnce, 200);
-    }
-
-    /**
-     * 启动时的作者提示。
-     *
-     * 每次启动都弹，不做「只弹一次」——这是署名，不是打扰。
-     * 用 postDelayed 让它排在界面首帧之后，避免和布局初始化抢时序。
-     */
-    private void showAboutOnce() {
-        if (isFinishing() || isDestroyed()) {
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.about_title)
-                .setMessage(R.string.about_message)
-                .setPositiveButton(R.string.about_ok, null)
-                .setCancelable(true)
-                .show();
     }
 
     private void loadColors() {
@@ -426,6 +436,17 @@ public class MainActivity extends Activity {
         statusSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         statusSubtitle.setLineSpacing(0f, 1.5f);
         card.addView(statusSubtitle);
+
+        TextView authorCredit = new TextView(this);
+        authorCredit.setText(R.string.about_message);
+        authorCredit.setTextColor(0xFFE53935);
+        authorCredit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        authorCredit.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        authorCredit.setLineSpacing(0f, 1.35f);
+        LinearLayout.LayoutParams authorParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        authorParams.topMargin = dp(6);
+        card.addView(authorCredit, authorParams);
 
         card.addView(spacer(8));
 
@@ -2063,6 +2084,7 @@ public class MainActivity extends Activity {
     private String openDeveloperOptions() {
         highlightWirelessDebuggingGuide();
         addLog("[adb] guide before jump: " + detectWirelessDebuggingShotOpen());
+        armWirelessToggleReturn();
         Intent dev = new Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
         dev.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
         dev.putExtra(":settings:fragment_args_key", "toggle_adb_wireless");
@@ -2090,6 +2112,77 @@ public class MainActivity extends Activity {
                 addLog("[adb] guide level=none · " + adbGuideText);
                 ui.post(this::startWirelessDebuggingGuideHighlight);
                 return "none";
+            }
+        }
+    }
+
+    /** 监听系统无线调试开关；设置页返回由开关事件触发，不必等 ADB TLS 探测完成。 */
+    private void armWirelessToggleReturn() {
+        disarmWirelessToggleReturn();
+        adbToggleSettingBeforeGuide = readWirelessDebuggingEnabled();
+        if (adbToggleSettingBeforeGuide != 0) {
+            addLog("[adb] wireless debug already enabled before settings; toggle-return watcher skipped");
+            return;
+        }
+        adbToggleReturnArmed = true;
+        adbToggleReturnDeadline = SystemClock.elapsedRealtime() + 45_000L;
+        try {
+            Uri settingUri = Settings.Global.getUriFor(ADB_WIFI_ENABLED_SETTING);
+            adbToggleObserver = new ContentObserver(ui) {
+                @Override
+                public void onChange(boolean selfChange, Uri uri) {
+                    checkWirelessToggleAndReturn("observer");
+                }
+            };
+            getContentResolver().registerContentObserver(settingUri, false, adbToggleObserver);
+            addLog("[adb] wireless toggle observer armed baseline=off");
+        } catch (Throwable t) {
+            addLog("[adb] wireless toggle observer unavailable: " + t.getClass().getSimpleName());
+        }
+        ui.removeCallbacks(adbTogglePoll);
+        ui.post(adbTogglePoll);
+    }
+
+    private int readWirelessDebuggingEnabled() {
+        try {
+            return Settings.Global.getInt(getContentResolver(), ADB_WIFI_ENABLED_SETTING, 0);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private void checkWirelessToggleAndReturn(String source) {
+        if (!adbToggleReturnArmed || adbToggleSettingBeforeGuide != 0
+                || readWirelessDebuggingEnabled() == 0) {
+            return;
+        }
+        adbToggleReturnArmed = false;
+        disarmWirelessToggleReturn();
+        adbWirelessHintActive = false;
+        clearWirelessDebuggingGuideHighlight();
+        adbReturnedToApp = true;
+        addLog("[adb] wireless debugging enabled via " + source + "; returning to main immediately");
+        adbImmediateConnectRequested.set(true);
+        showTab(0);
+        try {
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(intent);
+        } catch (Throwable t) {
+            addLog("[adb] immediate return failed: " + t.getClass().getSimpleName());
+        }
+        refreshAdbStatus();
+    }
+
+    private void disarmWirelessToggleReturn() {
+        adbToggleReturnArmed = false;
+        ui.removeCallbacks(adbTogglePoll);
+        ContentObserver observer = adbToggleObserver;
+        adbToggleObserver = null;
+        if (observer != null) {
+            try {
+                getContentResolver().unregisterContentObserver(observer);
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -2426,9 +2519,10 @@ public class MainActivity extends Activity {
         if (adbStatus == null) {
             return;
         }
-        final int generation = adbStatusGeneration.incrementAndGet();
         if (!adbMode()) {
+            final int generation = adbStatusGeneration.incrementAndGet();
             adbReadyCache = false;
+            adbLastSuccessfulProbeAt = 0;
             clearAdbRuntimeState();
             ui.post(() -> {
                 if (generation != adbStatusGeneration.get() || adbStatus == null) {
@@ -2444,6 +2538,19 @@ public class MainActivity extends Activity {
             });
             return;
         }
+        long lastOk = adbLastSuccessfulProbeAt;
+        long cacheAgeMs = SystemClock.elapsedRealtime() - lastOk;
+        if (adbReadyCache && lastOk > 0 && cacheAgeMs >= 0 && cacheAgeMs < 750) {
+            addLog("[adb][timing] status_probe cached=1 age_ms=" + cacheAgeMs);
+            return;
+        }
+        if (!adbStatusProbeInFlight.compareAndSet(false, true)) {
+            // 多个生命周期/返回设置页回调合并成一次后续探测，不并行争用同一 TLS 链路。
+            adbStatusProbeRerunRequested.set(true);
+            addLog("[adb][timing] status_probe coalesced=in_flight");
+            return;
+        }
+        final int generation = adbStatusGeneration.incrementAndGet();
         adbReadyCache = false;
         ui.post(() -> {
             if (generation == adbStatusGeneration.get() && adbMode() && adbStatus != null) {
@@ -2461,9 +2568,10 @@ public class MainActivity extends Activity {
             long probeT0 = SystemClock.elapsedRealtime();
             try {
                 AdbLink link = AdbLink.get(this);
-                // 先试缓存端点（一块 TLS 握手），失败才 mDNS 发现：开机重连从 1–3 秒压到 ~100 ms。
-                // 只有确认已配对过（有缓存键）才自动重连；从没配对过的机器直接走 mDNS 会干等 4 秒。
-                if (!link.ready() && AdbLink.hasCachedEndpoint(this)) {
+                // 无线调试开关刚变为开启时直接启动 mDNS/TLS，即使尚无成功端点缓存；
+                // 常规轮询仍只为已配对设备重连，避免启动时无意义地等 mDNS。
+                boolean connectRequested = adbImmediateConnectRequested.getAndSet(false);
+                if (!link.ready() && (connectRequested || AdbLink.hasCachedEndpoint(this))) {
                     String conn = link.fastConnect(4000);
                     addLog("[adb] status probe: " + conn);
                 }
@@ -2476,43 +2584,51 @@ public class MainActivity extends Activity {
                     + (SystemClock.elapsedRealtime() - probeT0) + " ok=" + ok);
             final boolean f = ok;
             ui.post(() -> {
-                if (generation != adbStatusGeneration.get() || !adbMode() || adbStatus == null) {
-                    return;
-                }
-                adbReadyCache = f;
-                if (!f) {
-                    clearAdbRuntimeState();
-                }
-                if (f && adbWirelessHintActive) {
-                    adbWirelessHintActive = false;
-                    clearWirelessDebuggingGuideHighlight();
-                }
-                if (!adbWirelessHintActive) {
-                    adbStatus.setText(f ? "\u5df2\u8fde\u63a5 \u00b7 \u65e0\u7ebf\u8c03\u8bd5 \u53ef\u7528"
-                            : (adbPairingPending
-                            ? "\u7b49\u5f85\u914d\u5bf9\u7801\u5e76\u8fde\u63a5..."
-                            : "\u672a\u8fde\u63a5\uff08\u5148\u914d\u5bf9\u5e76\u8fde\u63a5\uff09"));
-                }
-                updateAdbActionStates();
-                applyDetails();
-                if (f) {
-                    refreshAdbRootState();
-                    // startPrewarmIfPossible 自身带 prewarmStarted / adbPrepared 去重，
-                    // 已经预准备过的不会再跑一次 prepare。
-                    startPrewarmIfPossible();
-                    /*
-                     * 连接一成立就回主界面。
-                     *
-                     * 用户被引导跳到系统设置里开无线调试 / 点配对，开完人还停在
-                     * 设置页；只要探测到 shell 可用，立刻把 App 拉回前台并切到
-                     * 首页（showTab(0)），不给用户自己按返回的机会。
-                     *
-                     * 只在「第一次连上」时做一次：用 adbReturnedToApp 去重，
-                     * 否则 refreshAdbStatus 每次轮询成功都会把用户从别的页面拽回来。
-                     */
-                    if (!adbReturnedToApp) {
-                        adbReturnedToApp = true;
-                        returnToAppHome();
+                try {
+                    if (generation != adbStatusGeneration.get() || !adbMode() || adbStatus == null) {
+                        return;
+                    }
+                    adbReadyCache = f;
+                    adbLastSuccessfulProbeAt = f ? SystemClock.elapsedRealtime() : 0;
+                    if (!f) {
+                        clearAdbRuntimeState();
+                    }
+                    if (f && adbWirelessHintActive) {
+                        adbWirelessHintActive = false;
+                        clearWirelessDebuggingGuideHighlight();
+                    }
+                    if (!adbWirelessHintActive) {
+                        adbStatus.setText(f ? "\u5df2\u8fde\u63a5 \u00b7 \u65e0\u7ebf\u8c03\u8bd5 \u53ef\u7528"
+                                : (adbPairingPending
+                                ? "\u7b49\u5f85\u914d\u5bf9\u7801\u5e76\u8fde\u63a5..."
+                                : "\u672a\u8fde\u63a5\uff08\u5148\u914d\u5bf9\u5e76\u8fde\u63a5\uff09"));
+                    }
+                    updateAdbActionStates();
+                    applyDetails();
+                    if (f) {
+                        refreshAdbRootState();
+                        // startPrewarmIfPossible 自身带 prewarmStarted / adbPrepared 去重，
+                        // 已经预准备过的不会再跑一次 prepare。
+                        startPrewarmIfPossible();
+                        /*
+                         * 连接一成立就回主界面。
+                         *
+                         * 用户被引导跳到系统设置里开无线调试 / 点配对，开完人还停在
+                         * 设置页；只要探测到 shell 可用，立刻把 App 拉回前台并切到
+                         * 首页（showTab(0)），不给用户自己按返回的机会。
+                         *
+                         * 只在「第一次连上」时做一次：用 adbReturnedToApp 去重，
+                         * 否则 refreshAdbStatus 每次轮询成功都会把用户从别的页面拽回来。
+                         */
+                        if (!adbReturnedToApp) {
+                            adbReturnedToApp = true;
+                            returnToAppHome();
+                        }
+                    }
+                } finally {
+                    adbStatusProbeInFlight.set(false);
+                    if (adbStatusProbeRerunRequested.getAndSet(false)) {
+                        refreshAdbStatus();
                     }
                 }
             });
@@ -2551,6 +2667,7 @@ public class MainActivity extends Activity {
      */
     private void clearAdbRuntimeState() {
         adbPrepared = false;
+        adbLastSuccessfulProbeAt = 0;
         adbAutoPrepared = false;
         ksud = "-";
         mgr = "auto";
