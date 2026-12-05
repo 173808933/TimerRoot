@@ -27,6 +27,7 @@ public final class AdbFlow {
     private static final String LOG_READ_END = "__TR_TIMER_LOG_READ_END__";
     private static final String KSUD = TMP + "/ksud";
     private static final String KSUD_OVERRIDE = TMP + "/ksud.pkg.override";
+    private static final String KSUD_CHECK_END = "__TR_KSUD_CHECK_END__";
     private static final String[] KSU_PACKAGES = {
             "me.weishu.kernelsu", "me.weishu.kernelsu.pr", "me.weishu.kernelsu.next",
             "com.rifsxd.ksunext", "com.sukisu.ultra", "com.resukisu.resukisu",
@@ -97,8 +98,8 @@ public final class AdbFlow {
                     || deploy.contains("CONF_REUSE") || deploy.contains("CONF_COPIED")
                     || deploy.contains("CONF_MATCH_COPIED");
             boolean reused = deploy.contains("TIMER_REUSE") && deploy.contains("CONF_REUSE");
-            addLog(sink, "[adb][prepare] oneShot elapsed_ms=" + totalMs
-                    + " local_ms=" + localMs + " reply_bytes=" + result.length()
+            addLog(sink, "[adb][prepare] oneShot elapsed_s=" + seconds(totalMs)
+                    + " local_s=" + seconds(localMs) + " reply_bytes=" + result.length()
                     + " deploy=" + (deployed ? "ok" : deploy.trim())
                     + " reuse=" + (reused ? 1 : 0)
                     + " md5=" + localMd5
@@ -294,7 +295,7 @@ public final class AdbFlow {
                 "( toybox timeout 1 am kill-all >/dev/null 2>&1 & ) ; echo PREP_DONE", 2);
         long ms = SystemClock.elapsedRealtime() - t0;
         if (sink != null) {
-            sink.log("[adb] 后台清理已派发（" + ms + " ms）"
+            sink.log("[adb] 后台清理已派发（" + seconds(ms) + " 秒）"
                     + (prep.contains("PREP_DONE") ? "" : "，返回：" + prep.trim()));
         }
     }
@@ -322,7 +323,12 @@ public final class AdbFlow {
 
             AdbLink link = AdbLink.get(ctx);
             sink.log("[adb] 准备 KernelSU 管理器");
-            sink.log("[adb] " + prepareKsudForRun(link));
+            String ksudState = prepareKsudForRun(link);
+            sink.log("[adb] " + ksudState);
+            if (ksudState.startsWith("ksud=指定管理器")
+                    || ksudState.startsWith("ksud=指定包无 libksud.so")) {
+                return "指定的 KernelSU 管理器准备失败：" + ksudState;
+            }
             prepareSystem(link, sink);
             /*
              * 启动命令：整体塞进 `sh -c '<整段>'`，外层 shell 不再解析内部的
@@ -351,17 +357,37 @@ public final class AdbFlow {
                     + "setsid nohup ./timer --conf timer.conf fake"
                     + " >timer.log 2>&1 </dev/null & ) ; sleep 0.15 ; echo STARTED";
             String run = "sh -c " + quote(inner);
+            sink.log("[adb][diag] launch_inner=" + inner);
             long startT0 = SystemClock.elapsedRealtime();
-            String rr = link.exec(run, 4);
+            /*
+             * 不在 STARTED 上等满 4 s。
+             *
+             * 无线调试首连 / 通道被系统回收后，adbd 的 shell stream 往往要等
+             * reader.join 超时才收尾；21:26 那次日志的 launch_exec 正好 4.01 s，
+             * 就是撞在这个 4 s 上限上。命令其实早就执行了，只是流没关。
+             * 这里把上限压到 1 s，再用 timer.log 里是否真的出现启动标记复核。
+             */
+            String rr = link.exec(run, 1);
             long startMs = SystemClock.elapsedRealtime() - startT0;
-            addLog(sink, "[adb][timing] launch_exec elapsed_ms=" + startMs
-                    + " started=" + rr.contains("STARTED") + " cmd_len=" + run.length()
+            boolean started = rr.contains("STARTED");
+            addLog(sink, "[adb][timing] launch_exec elapsed_s=" + seconds(startMs)
+                    + " started=" + started + " cmd_len=" + run.length()
                     + " reply=" + rr.trim());
-            if (!rr.contains("STARTED")) {
-                // 启动没成功就绝不能继续读 timer.log —— 那是上一轮的残留，
-                // 会把上一轮的 KSU_LOADED 当成这一轮的结果。
-                sink.log("[adb] 启动失败，中止本次流程：" + rr.trim());
-                return "启动失败：" + rr.trim();
+            if (!started) {
+                String probe = link.exec("tail -c 8192 " + TMP + "/timer.log 2>/dev/null"
+                        + "; echo " + LOG_READ_END, 2, LOG_READ_END);
+                probe = stripLogReadEnd(probe);
+                boolean viaLog = probe.contains("[+] pid=") || probe.contains("[scan] timer");
+                addLog(sink, "[adb][timing] launch_verify elapsed_s=" + seconds(startMs)
+                        + " via_log=" + viaLog + " bytes=" + probe.length());
+                if (!viaLog) {
+                    // 启动没成功就绝不能继续读 timer.log —— 那是上一轮的残留，
+                    // 会把上一轮的 KSU_LOADED 当成这一轮的结果。
+                    sink.log("[adb] 启动失败，中止本次流程：" + rr.trim());
+                    return "启动失败：" + rr.trim();
+                }
+                sink.log("[adb] launch stream 未及时回 STARTED，但 timer.log 已在跑，继续");
+                started = true;
             }
             sink.log("[adb] 已启动，等内核日志…");
 
@@ -395,6 +421,16 @@ public final class AdbFlow {
                     break;
                 }
                 /*
+                 * fake cred 写入没生效时，子进程根本到不了 uid=0（日志就是
+                 * "child did not reach euid 0"）。这时 ksud 会以 2000 跑，
+                 * late-load 永远等不到 KSU_LOADED —— 立刻以失败终态返回，
+                 * 不让 UI 白等 90 s。
+                 */
+                if (log.contains("child did not reach euid 0")) {
+                    terminalMarker = "EUID_FAIL";
+                    break;
+                }
+                /*
                  * parking without reap 不再当终态。
                  *
                  * timer.c:3732 的 park_forever("fake cred page held; reboot to clean")
@@ -412,15 +448,21 @@ public final class AdbFlow {
                     break;
                 }
             }
-            addLog(sink, "[adb][timing] poll done elapsed_ms="
-                    + (SystemClock.elapsedRealtime() - pollT0) + " polls=" + polls
-                    + " interval_ms=[150..400] read_end_marker=1 marker="
+            addLog(sink, "[adb][timing] poll done elapsed_s="
+                    + seconds(SystemClock.elapsedRealtime() - pollT0) + " polls=" + polls
+                    + " interval_s=[0.15..0.40] read_end_marker=1 marker="
                     + (terminalMarker.isEmpty() ? "none" : terminalMarker));
-            String finalLog = link.exec("tail -c 131072 " + TMP
-                    + "/timer.log 2>/dev/null; echo " + LOG_READ_END, 2, LOG_READ_END);
-            finalLog = stripLogReadEnd(finalLog);
-            if (!finalLog.isEmpty()) {
-                log = finalLog;
+            /*
+             * 只有失败路径才补一次完整日志。KSU_LOADED 已经是明确成功终态，
+             * 再 tail 一次会白等 2 s 上限（22:35 那次 3 s 空等就出在这里）。
+             */
+            if (terminalMarker.isEmpty() || !log.contains(terminalMarker)) {
+                String finalLog = link.exec("tail -c 131072 " + TMP
+                        + "/timer.log 2>/dev/null; echo " + LOG_READ_END, 2, LOG_READ_END);
+                finalLog = stripLogReadEnd(finalLog);
+                if (!finalLog.isEmpty()) {
+                    log = finalLog;
+                }
             }
             if (!terminalMarker.isEmpty() && !log.contains(terminalMarker)) {
                 log += "\n" + terminalMarker;
@@ -989,18 +1031,29 @@ public final class AdbFlow {
     }
 
     private static String prepareKsud(AdbLink link) {
-        String override = firstLine(link.exec("cat " + KSUD_OVERRIDE + " 2>/dev/null", 10));
+        String override = firstLine(link.exec("cat " + KSUD_OVERRIDE + " 2>/dev/null; "
+                + "echo; echo " + KSUD_CHECK_END, 3, KSUD_CHECK_END));
+        return prepareKsud(link, override, "");
+    }
+
+    private static String prepareKsud(AdbLink link, String override, String cachedPkg) {
+        override = firstLine(override);
         if (!override.isEmpty()) {
+            if (!override.matches("[A-Za-z0-9._]+")) {
+                return "ksud=指定管理器包名无效（" + override + "）";
+            }
+            if (override.equals(cachedPkg)) {
+                return "ksud=" + KSUD + "（沿用已指定管理器 " + override + "）";
+            }
             String apk = packageApk(link, override);
             if (apk.isEmpty()) {
-                return "ksud=指定管理器未安装（" + override + "）；"
-                        + prepareKsudAuto(link);
+                return "ksud=指定管理器未安装（" + override + "）";
             }
             String selected = adoptKsud(link, apk, override);
             if (selected.contains("KSUD_OK")) {
                 return "ksud=" + KSUD + "（手动指定 " + override + "）";
             }
-            return "ksud=指定包无 libksud.so（" + override + "）；" + prepareKsudAuto(link);
+            return "ksud=指定包无 libksud.so（" + override + "）；" + selected.trim();
         }
 
         String cached = cachedKsud(link);
@@ -1013,15 +1066,21 @@ public final class AdbFlow {
     /** 默认提权不阻塞在 pm 全量扫描；无缓存时由 timer 的 late-load 自己识别。 */
     private static String prepareKsudForRun(AdbLink link) {
         String state = link.exec("if [ -s " + KSUD_OVERRIDE + " ]; then "
-                + "echo OVERRIDE; cat " + KSUD_OVERRIDE
-                + "; elif [ -s " + KSUD + " ] && [ -x " + KSUD + " ]; then "
-                + "echo CACHE; cat " + KSUD + ".pkg 2>/dev/null; "
-                + "else echo DEFER; fi; echo __TR_KSUD_CHECK_END__",
-                3, "__TR_KSUD_CHECK_END__");
-        String[] rows = state.split("\\n", 2);
+                + "echo OVERRIDE; cat " + KSUD_OVERRIDE + "; echo; "
+                + "if [ -s " + KSUD + " ] && [ -x " + KSUD + " ]; then "
+                + "echo CACHE; cat " + KSUD + ".pkg 2>/dev/null; echo; "
+                + "else echo NOCACHE; fi; "
+                + "elif [ -s " + KSUD + " ] && [ -x " + KSUD + " ]; then "
+                + "echo CACHE; cat " + KSUD + ".pkg 2>/dev/null; echo; "
+                + "else echo DEFER; fi; echo " + KSUD_CHECK_END,
+                3, KSUD_CHECK_END);
+        String[] rows = state.split("\\n", -1);
         String kind = rows.length == 0 ? "" : rows[0].trim();
         if ("OVERRIDE".equals(kind)) {
-            return prepareKsud(link);
+            String override = rows.length > 1 ? firstLine(rows[1]) : "";
+            String cacheKind = rows.length > 2 ? rows[2].trim() : "";
+            String cachedPkg = rows.length > 3 ? firstLine(rows[3]) : "";
+            return prepareKsud(link, override, "CACHE".equals(cacheKind) ? cachedPkg : "");
         }
         if ("CACHE".equals(kind)) {
             String pkg = rows.length > 1 ? firstLine(rows[1]) : "";
@@ -1082,9 +1141,15 @@ public final class AdbFlow {
     }
 
     private static String packageApk(AdbLink link, String pkg) {
-        for (String[] apk : listManagerApks(link)) {
-            if (pkg.equals(apk[1])) {
-                return apk[0];
+        String paths = link.exec("pm path " + quote(pkg) + " 2>/dev/null; echo; echo "
+                + KSUD_CHECK_END, 4, KSUD_CHECK_END);
+        for (String line : paths.split("\\n")) {
+            line = line.trim();
+            if (line.startsWith("package:")) {
+                String apk = line.substring(8).trim();
+                if (!apk.isEmpty()) {
+                    return apk;
+                }
             }
         }
         return "";
@@ -1101,6 +1166,9 @@ public final class AdbFlow {
     private static String adoptKsud(AdbLink link, String apk, String pkg) {
         String command = "APK=" + quote(apk) + "; PKG=" + quote(pkg) + "; D=${APK%/*}; T="
                 + KSUD + "; "
+                + "if [ -s \"$T\" ] && [ -x \"$T\" ] "
+                + "&& [ \"$(cat \"$T.pkg\" 2>/dev/null)\" = \"$PKG\" ]; then "
+                + "echo KSUD_OK_CACHED; else "
                 + "rm -f \"$T.new\"; "
                 + "for f in \"$D/lib/arm64/libksud.so\" \"$D/lib/arm/libksud.so\"; do "
                 + "if [ -s \"$f\" ]; then cp -f \"$f\" \"$T.new\" && break; fi; done; "
@@ -1113,8 +1181,8 @@ public final class AdbFlow {
                 + "[ -s \"$T.new\" ] && break; done; fi; "
                 + "if [ -s \"$T.new\" ]; then chmod 755 \"$T.new\" && mv -f \"$T.new\" \"$T\" "
                 + "&& printf '%s' \"$PKG\" > \"$T.pkg\" && echo KSUD_OK; "
-                + "else rm -f \"$T.new\"; echo KSUD_MISSING; fi";
-        return link.exec(command, 30);
+                + "else rm -f \"$T.new\"; echo KSUD_MISSING; fi; fi; echo " + KSUD_CHECK_END;
+        return link.exec(command, 30, KSUD_CHECK_END);
     }
 
     private static boolean looksLikeManager(String pkg) {
@@ -1239,6 +1307,10 @@ public final class AdbFlow {
 
     private static String quote(String text) {
         return "'" + text.replace("'", "'\\''") + "'";
+    }
+
+    private static String seconds(long millis) {
+        return String.format(java.util.Locale.US, "%.2f", millis / 1000.0);
     }
 
     private static byte[] readAsset(Context ctx, String name) {

@@ -81,6 +81,11 @@ public final class PairingNotification {
     }
 
     public static void result(Context ctx, boolean connected, boolean paired, String text) {
+        // 一旦配对成功，输入框就已过期；即使 TLS shell 还在建立，也不要留下旧的 RemoteInput。
+        if (connected || paired) {
+            cancel(ctx);
+            return;
+        }
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);
         if (nm == null) {
             return;
@@ -92,10 +97,17 @@ public final class PairingNotification {
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setAutoCancel(true);
-        if (!connected) {
+        if (!paired) {
             builder.addAction(inputAction(ctx));
         }
         Notification n = builder.build();
         nm.notify(ID, n);
+    }
+
+    public static void cancel(Context ctx) {
+        NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+        if (nm != null) {
+            nm.cancel(ID);
+        }
     }
 }

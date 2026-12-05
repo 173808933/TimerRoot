@@ -11,30 +11,30 @@
     <string name="about_ok">知道了</string>
 
     <!-- 状态总览 -->
-    <string name="status_disconnected">adb无线调试未连接</string>
+    <string name="status_disconnected">ADB 未连接</string>
     <string name="status_connected">Shizuku 已连接</string>
-    <string name="status_ready">软件就绪</string>
-    <string name="status_rooted">提权root成功</string>
-    <string name="status_failed">root失败</string>
+    <string name="status_ready">就绪</string>
+    <string name="status_rooted">Root 已获取</string>
+    <string name="status_failed">Root 失败</string>
 
     <!-- 引导 -->
-    <string name="guide_title">执行步骤3</string>
-    <string name="step_shizuku">连接 Shizuku</string>
-    <string name="step_prepare">准备内核执行漏洞</string>
+    <string name="guide_title">步骤</string>
+    <string name="step_shizuku">Shizuku 连接</string>
+    <string name="step_prepare">Exploit 准备</string>
     <string name="step_diagnose">诊断</string>
-    <string name="step_root">跑漏洞后KernelSU接管</string>
-    <string name="grant_shizuku">去授权</string>
+    <string name="step_root">KernelSU 接管</string>
+    <string name="grant_shizuku">授权</string>
 
     <!-- 主操作 -->
-    <string name="action_root">只获取 root shell</string>
+    <string name="action_root">仅 SU Shell</string>
     <string name="action_ksu">一键 root KernelSU接管root</string>
-    <string name="action_stop">停止提权</string>
+    <string name="action_stop">停止</string>
     <string name="action_start_adb">启动</string>
-    <string name="adb_pair">配对无线调试</string>
+    <string name="adb_pair">配对</string>
     <string name="adb_run">一键 root KernelSU接管root</string>
-    <string name="adb_su">复验 su</string>
+    <string name="adb_su">复验 SU</string>
     <string name="adb_drop">断开</string>
-    <string name="adb_manual">手动填端口</string>
+    <string name="adb_manual">手动端口</string>
 
     <!-- 设备详情 -->
     <string name="detail_title">设备</string>
@@ -45,7 +45,7 @@
     <string name="detail_ksu">KernelSU</string>
     <string name="detail_selinux">SELinux</string>
     <string name="detail_seccomp">Seccomp</string>
-    <string name="detail_root">root</string>
+    <string name="detail_root">Root</string>
     <string name="detail_manager">管理器</string>
     <string name="detail_vivo">vivo</string>
     <string name="detail_link">连接</string>
@@ -55,14 +55,14 @@
     <string name="tool_diagnose">排障</string>
     <string name="tool_log">日志</string>
     <string name="tool_import">导入 conf</string>
-    <string name="tool_derive">从 boot.img 导入</string>
-    <string name="tool_derive_ota">从 OTA全量包 导入</string>
+    <string name="tool_derive">boot.img 导入</string>
+    <string name="tool_derive_ota">OTA 导入</string>
     <string name="tool_prepare">重新准备</string>
-    <string name="tool_diag">看内核探测</string>
-    <string name="tool_selfcheck">看上次日志</string>
+    <string name="tool_diag">内核探测</string>
+    <string name="tool_selfcheck">上次日志</string>
     <string name="tool_lastlog">上次日志</string>
     <string name="tool_clean">清理临时文件</string>
-    <string name="tool_rootcmd">root 命令</string>
+    <string name="tool_rootcmd">Root 命令</string>
     <string name="tool_shizuku">打开 Shizuku</string>
 
     <!-- Tab -->
@@ -73,17 +73,17 @@
     <string name="log_export">导出</string>
     <string name="log_copy">复制</string>
     <string name="log_clear">清空</string>
-    <string name="log_clear_title">清空日志？</string>
-    <string name="log_clear_msg">清了就找不回来了。</string>
-    <string name="log_clear_done">日志清空</string>
-    <string name="log_back_bottom">↓ 回到底部</string>
+    <string name="log_clear_title">清空日志</string>
+    <string name="log_clear_msg">不可恢复。</string>
+    <string name="log_clear_done">已清空</string>
+    <string name="log_back_bottom">↓ 底部</string>
 
     <!-- 风险提示 -->
-    <string name="risk_hint">root 只在这本次开机有效，重启会掉root。失败了请重启。</string>
+    <string name="risk_hint">Root 仅本次开机有效。重启失效。失败后重启。</string>
 
     <!-- SELinux 开关 -->
-    <string name="action_selinux">SELinux 改宽容</string>
-    <string name="action_selinux_on">SELinux 已宽容 · 点一下改回强制</string>
-    <string name="action_selinux_hint">打开后违例只记日志不拦截，本次开机有效，重启自动恢复强制。</string>
-    <string name="action_selinux_needroot">先跑一次一键 root，拿到 su 才能改。</string>
+    <string name="action_selinux">SELinux 宽容</string>
+    <string name="action_selinux_on">SELinux 宽容 · 点此还原</string>
+    <string name="action_selinux_hint">违例仅记录，不拦截。本次开机有效。</string>
+    <string name="action_selinux_needroot">需先获取 Root。</string>
 </resources>

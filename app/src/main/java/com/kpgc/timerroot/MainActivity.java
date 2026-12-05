@@ -77,6 +77,8 @@ public class MainActivity extends Activity {
     private static final String TAG = "TimerRoot";
     public static final String ACTION_ADB_CONNECTED =
             "com.kpgc.timerroot.action.ADB_CONNECTED";
+    public static final String ACTION_ADB_PAIRED =
+            "com.kpgc.timerroot.action.ADB_PAIRED";
     private static final int REQUEST_CODE = 1001;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -144,6 +146,7 @@ public class MainActivity extends Activity {
             }
             if (SystemClock.elapsedRealtime() >= adbToggleReturnDeadline) {
                 disarmWirelessToggleReturn();
+                AdbLink.stopConnectWatcher();
                 addLog("[adb] wireless toggle observer expired");
                 return;
             }
@@ -180,6 +183,10 @@ public class MainActivity extends Activity {
     private boolean rootProbing;
 
     private volatile boolean rootOperationRunning;
+    /** 本次进程内是否已经展示过「临时 root 成功」界面，避免 applyDetails 反复刷。 */
+    private volatile boolean rootSuccessShown;
+    /** openDeveloperOptions 里：无线调试已开且已授权时，阻止继续跳设置页。 */
+    private volatile boolean adbSkipSettingsJump;
     private LinearLayout rootProgressCard;
     private ProgressBar rootProgressBar;
     private TextView rootProgressStage;
@@ -331,6 +338,70 @@ public class MainActivity extends Activity {
         ui.postDelayed(this::requestNotifPermissionOnLaunch, 400);
         // 启动即预准备：ADB 模式下一进应用就在后台部署 timer/conf，点一键 root 时直接复用。
         ui.postDelayed(this::startPrewarmIfPossible, 800);
+    }
+
+    /**
+     * 随机动态背景：每次启动抽一组配色，两层径向光斑缓慢漂移。
+     * 纯 Canvas 绘制，无图片资源，无额外线程。
+     */
+    private static final class BackdropView extends View {
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final int[] tone = new int[3];
+        private final float[] phase = new float[3];
+        private final long startedAt = SystemClock.elapsedRealtime();
+
+        BackdropView(Context ctx) {
+            super(ctx);
+            final int[][] palettes = {
+                    {0xFF070B12, 0xFF14324D, 0xFF1E5E57},
+                    {0xFF0A0712, 0xFF2A1B4A, 0xFF55286B},
+                    {0xFF060F12, 0xFF12404D, 0xFF2A6E52},
+                    {0xFF120810, 0xFF3A1F3F, 0xFF65304A},
+                    {0xFF080F0A, 0xFF1D4A36, 0xFF3F7550},
+                    {0xFF0B0A14, 0xFF243056, 0xFF3E4E8C},
+            };
+            java.util.Random rnd = new java.util.Random();
+            int[] p = palettes[rnd.nextInt(palettes.length)];
+            tone[0] = p[0];
+            tone[1] = p[1];
+            tone[2] = p[2];
+            for (int i = 0; i < 3; i++) {
+                phase[i] = rnd.nextFloat() * 6.2831855f;
+            }
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float t = (SystemClock.elapsedRealtime() - startedAt) % 60000L / 60000f;
+            /* 底色：左上到右下的线性渐变 */
+            paint.setShader(new android.graphics.LinearGradient(
+                    0, 0, w, h, tone[0], tone[2],
+                    android.graphics.Shader.TileMode.CLAMP));
+            canvas.drawRect(0, 0, w, h, paint);
+            /* 两团缓慢漂移的光斑 */
+            for (int i = 0; i < 2; i++) {
+                float ang = t * 6.2831855f + phase[i];
+                float cx = w * (0.5f + 0.34f * (float) Math.cos(ang));
+                float cy = h * (0.45f + 0.30f * (float) Math.sin(ang * 1.3f + phase[i]));
+                float radius = Math.max(w, h) * (0.38f + 0.12f * (float) Math.sin(ang * 0.7f));
+                int core = i == 0
+                        ? (tone[1] | 0xFF000000)
+                        : (tone[2] | 0xFF000000);
+                int edge = core & 0x00FFFFFF;
+                paint.setShader(new android.graphics.RadialGradient(
+                        cx, cy, radius, core, edge,
+                        android.graphics.Shader.TileMode.CLAMP));
+                canvas.drawRect(0, 0, w, h, paint);
+            }
+            paint.setShader(null);
+            postInvalidateOnAnimation();
+        }
     }
 
     private void loadColors() {
@@ -631,21 +702,34 @@ public class MainActivity extends Activity {
         card.setBackgroundResource(R.drawable.bg_glass_card);
 
         // 主路径：一次跑完 提权 + KernelSU（fake cred 那条本来就自带 rootd）
-        actionOneTapBtn = actionButton(R.string.action_ksu, true, v -> confirmOneTap());
+        actionOneTapBtn = actionButton(R.string.action_ksu, true, v -> {
+            addLog("[ui] 点击：一键 root + KernelSU · ksu=" + ksu
+                    + " rootOpen=" + rootOpen + " adb=" + adbReadyCache
+                    + " running=" + rootOperationRunning);
+            confirmOneTap();
+        });
         card.addView(actionOneTapBtn);
         actionOneTapHint = actionHint(R.string.action_ksu);
         card.addView(actionOneTapHint);
         card.addView(spacer(10));
 
         // 备选：只要一个 uid=0 的 shell，不碰 KernelSU（调试/排障用）
-        actionShellOnlyBtn = secondaryButton(R.string.action_root, v -> confirmShellOnly());
+        actionShellOnlyBtn = secondaryButton(R.string.action_root, v -> {
+            addLog("[ui] 点击：只获取 root shell · adb=" + adbReadyCache
+                    + " running=" + rootOperationRunning);
+            confirmShellOnly();
+        });
         card.addView(actionShellOnlyBtn);
         actionShellOnlyHint = actionHint(R.string.action_root);
         card.addView(actionShellOnlyHint);
         card.addView(spacer(12));
 
         // 停止
-        actionStopBtn = actionButton(R.string.action_stop, false, v -> stopRoot());
+        actionStopBtn = actionButton(R.string.action_stop, false, v -> {
+            addLog("[ui] 点击：停止提权 · running=" + rootOperationRunning
+                    + " preparing=" + preparing);
+            stopRoot();
+        });
         card.addView(actionStopBtn);
         card.addView(spacer(12));
 
@@ -1206,12 +1290,22 @@ public class MainActivity extends Activity {
         setIntent(intent);
         if (intent != null && ACTION_ADB_CONNECTED.equals(intent.getAction())) {
             adbPairingPending = false;
+            adbReturnedToApp = true;
+            PairingNotification.cancel(this);
             /* PairingReceiver 已经用 shellReady() 确认成功，先把主卡片
              * 立即切成已连接；后台状态刷新随后补齐内核字段。 */
             adbReadyCache = true;
             showTab(0);
             addLog("[adb] 无线调试授权成功，已返回主界面");
             applyDetails();
+            refreshAdbStatus();
+        } else if (intent != null && ACTION_ADB_PAIRED.equals(intent.getAction())) {
+            adbPairingPending = false;
+            adbReadyCache = false;
+            adbReturnedToApp = true;
+            adbImmediateConnectRequested.set(true);
+            showTab(0);
+            addLog("[adb] 首次配对码验证成功，已返回主界面并继续连接");
             refreshAdbStatus();
         }
     }
@@ -1301,6 +1395,10 @@ public class MainActivity extends Activity {
             statusTitle.setTextColor(colorGreen);
             statusSubtitle.setText("KernelSU加载成功");
             summary += " · root 已获取 · 本次开机有效";
+            /* 提权进行中不提前加载成功页，交给 finishRootOperation 收尾时一次性加载。 */
+            if (!rootOperationRunning) {
+                showTempRootSuccessOnce();
+            }
         } else if (rootOpen) {
             statusTitle.setText(R.string.status_rooted);
             statusTitle.setTextColor(colorGreen);
@@ -1425,8 +1523,13 @@ public class MainActivity extends Activity {
                 ? "已获取 root Shell（本次开机有效）"
                 : (canRun ? "只提权，不加载 KernelSU（排障用）"
                 : missingStep(authorized, bound))));
-        actionStopBtn.setEnabled(rootOpen);
-        actionStopBtn.setAlpha(rootOpen ? 1f : 0.45f);
+        /*
+         * 停止提权只在「提权/准备正在跑」时可点。
+         * 未开始、已成功、已失败时一律禁用，避免误触把状态改乱。
+         */
+        boolean canStop = rootOperationRunning || preparing;
+        actionStopBtn.setEnabled(canStop);
+        actionStopBtn.setAlpha(canStop ? 1f : 0.45f);
         refreshSelinuxButton();
     }
 
@@ -1714,7 +1817,8 @@ public class MainActivity extends Activity {
             boolean wasPending = guideBackPending;
             guideBackPending = false;
             addLog("[adb] guide returned from settings: request=" + request
-                    + " result=" + result + " away_ms=" + away
+                    + " result=" + result + " away_s="
+                    + String.format(Locale.US, "%.2f", away / 1000.0)
                     + " pending=" + wasPending);
             if (wasPending && away > 800) {
                 showInAppGuidePanel(adbGuideLevel.isEmpty() ? "developer" : adbGuideLevel);
@@ -1972,8 +2076,9 @@ public class MainActivity extends Activity {
     private static final String PREF_LINK = "link_mode";
 
     private boolean adbMode() {
+        /* 默认连接方式就是软件自带的 ADB 直连（不装 Shizuku）。 */
         return "adb".equals(getSharedPreferences("timer", MODE_PRIVATE)
-                .getString(PREF_LINK, "shizuku"));
+                .getString(PREF_LINK, "adb"));
     }
 
     private void setLinkMode(String mode) {
@@ -2084,7 +2189,16 @@ public class MainActivity extends Activity {
     private String openDeveloperOptions() {
         highlightWirelessDebuggingGuide();
         addLog("[adb] guide before jump: " + detectWirelessDebuggingShotOpen());
+        prepareWirelessAdbFastPath();
+        adbSkipSettingsJump = false;
         armWirelessToggleReturn();
+        if (adbSkipSettingsJump) {
+            /* 无线调试本来就开着、且已经授权过：已自动连接并回主界面，
+             * 这时再跳设置页等于把用户又拽回去，直接取消这一跳。 */
+            adbSkipSettingsJump = false;
+            addLog("[adb] 无线调试已开启且已授权：取消跳转设置页，留在主界面");
+            return adbGuide("developer", "无线调试已开着，已自动连接并留在主界面");
+        }
         Intent dev = new Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
         dev.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
         dev.putExtra(":settings:fragment_args_key", "toggle_adb_wireless");
@@ -2116,16 +2230,41 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Resolve the TLS port and load/generate the ADB key while Settings is on screen. */
+    private void prepareWirelessAdbFastPath() {
+        AdbLink.startConnectWatcher(getApplicationContext());
+        final android.content.Context app = getApplicationContext();
+        Thread warmup = new Thread(() -> {
+            long startedAt = SystemClock.elapsedRealtime();
+            try {
+                AdbLink.get(app);
+                android.util.Log.i("TimerRootAdb", "client warmup elapsed_s="
+                        + String.format(Locale.US, "%.2f",
+                        (SystemClock.elapsedRealtime() - startedAt) / 1000.0));
+            } catch (Throwable t) {
+                android.util.Log.w("TimerRootAdb", "client warmup failed", t);
+            }
+        }, "adb-fast-connect-warmup");
+        warmup.setDaemon(true);
+        warmup.start();
+    }
+
     /** 监听系统无线调试开关；设置页返回由开关事件触发，不必等 ADB TLS 探测完成。 */
     private void armWirelessToggleReturn() {
         disarmWirelessToggleReturn();
         adbToggleSettingBeforeGuide = readWirelessDebuggingEnabled();
-        if (adbToggleSettingBeforeGuide != 0) {
-            addLog("[adb] wireless debug already enabled before settings; toggle-return watcher skipped");
-            return;
-        }
         adbToggleReturnArmed = true;
         adbToggleReturnDeadline = SystemClock.elapsedRealtime() + 45_000L;
+        if (adbToggleSettingBeforeGuide != 0) {
+            /*
+             * 进设置之前无线调试就开着：不再像以前那样直接跳过 watcher。
+             * 立刻走一次「检测到已开启」的处理：已授权就马上连、马上回主界面；
+             * 没授权就留在设置里等用户输配对码。
+             */
+            addLog("[adb] 进入设置前无线调试已开启（baseline=on）：立即尝试自动连接");
+            onWirelessEnabledDetected("pre-enabled");
+            return;
+        }
         try {
             Uri settingUri = Settings.Global.getUriFor(ADB_WIFI_ENABLED_SETTING);
             adbToggleObserver = new ContentObserver(ui) {
@@ -2152,25 +2291,35 @@ public class MainActivity extends Activity {
     }
 
     private void checkWirelessToggleAndReturn(String source) {
-        if (!adbToggleReturnArmed || adbToggleSettingBeforeGuide != 0
-                || readWirelessDebuggingEnabled() == 0) {
+        if (!adbToggleReturnArmed || readWirelessDebuggingEnabled() == 0) {
             return;
         }
         adbToggleReturnArmed = false;
         disarmWirelessToggleReturn();
-        adbWirelessHintActive = false;
-        clearWirelessDebuggingGuideHighlight();
-        adbReturnedToApp = true;
-        addLog("[adb] wireless debugging enabled via " + source + "; returning to main immediately");
-        adbImmediateConnectRequested.set(true);
-        showTab(0);
-        try {
-            Intent intent = new Intent(this, MainActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            startActivity(intent);
-        } catch (Throwable t) {
-            addLog("[adb] immediate return failed: " + t.getClass().getSimpleName());
+        onWirelessEnabledDetected(source);
+    }
+
+    /**
+     * 检测到无线调试「开着」后的唯一动作入口。
+     *
+     * 已授权过：立刻置自动连接标记并马上回到主界面（不等 shell ready，
+     * 连接在后台跑；连上后 status_probe 会再补一次日志）。
+     * 没授权过：留在系统设置页，等用户在通知栏/弹窗里输入 6 位配对码，
+     * 配对完成后由 onAdbPairingFinished 负责主动连接并快速回主界面。
+     */
+    private void onWirelessEnabledDetected(String source) {
+        boolean paired = PairingReceiver.hasPairedOnce(this);
+        addLog("[adb] 检测到无线调试已开启 via " + source + " · 已配对过=" + paired);
+        if (!paired) {
+            addLog("[adb] 尚未授权：保持在设置页，先让用户输入 6 位配对码"
+                    + "（输完会自动连接并快速回主界面）");
+            return;
         }
+        adbReturnedToApp = false;
+        adbImmediateConnectRequested.set(true);
+        adbSkipSettingsJump = true;
+        addLog("[adb] 已授权过：立即自动连接无线调试，并不等结果先切回主界面");
+        returnToAppHome();
         refreshAdbStatus();
     }
 
@@ -2342,23 +2491,33 @@ public class MainActivity extends Activity {
      * 只自动弹一次：拒绝或弹过就不再打扰，点配对按钮时再按需请求。
      */
     private void requestNotifPermissionOnLaunch() {
-        if (Build.VERSION.SDK_INT < 33 || notifPermissionGranted() || notifRequestInFlight) {
-            addLog("[notif] permission ok or not needed (sdk=" + Build.VERSION.SDK_INT + ")");
+        if (Build.VERSION.SDK_INT < 33) {
+            addLog("[notif] 无需通知权限（sdk=" + Build.VERSION.SDK_INT + "）");
             return;
         }
-        android.content.SharedPreferences prefs = getSharedPreferences("timer", MODE_PRIVATE);
-        if (prefs.getBoolean(PREF_NOTIF_ASKED, false) && !prefs.getBoolean(PREF_NOTIF_GRANTED, false)) {
-            addLog("[notif] 已请求过且未授予，本次不再自动弹（点配对按钮可再次请求）");
+        if (notifPermissionGranted()) {
+            getSharedPreferences("timer", MODE_PRIVATE).edit()
+                    .putBoolean(PREF_NOTIF_GRANTED, true).apply();
+            addLog("[notif] 通知权限已授予：配对码可直接在通知栏输入");
             return;
         }
+        if (notifRequestInFlight) {
+            addLog("[notif] 通知权限请求已在途中，跳过重复弹窗");
+            return;
+        }
+        /*
+         * 每次打开应用都主动要一次，不再用持久化标记压住。
+         * 配对码必须落在通知栏才顺手；用户上次拒绝过也要再给一次机会。
+         */
         notifRequestInFlight = true;
-        prefs.edit().putBoolean(PREF_NOTIF_ASKED, true).apply();
-        addLog("[notif] 请求 POST_NOTIFICATIONS（配对码在通知栏输入）");
+        addLog("[notif] 打开应用自动请求 POST_NOTIFICATIONS（配对码在通知栏输入）");
         requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
                 REQ_NOTIF_LAUNCH);
     }
 
     private static final String PREF_NOTIF_ASKED = "notif_asked";
+    /** 上次提权总耗时（ms），供“临时 Root 成功”页在重启后也显示用时。 */
+    private static final String PREF_LAST_ROOT_MS = "last_root_ms";
     private static final String PREF_NOTIF_GRANTED = "notif_granted";
     private static final int REQ_NOTIF_LAUNCH = 0x0A12;
     /** 打开系统设置时的 requestCode；回来时靠它判断"刚从设置页回来"。 */
@@ -2495,9 +2654,8 @@ public class MainActivity extends Activity {
                 String pair = link.doPair(pp, code);
                 addLog("[adb] " + pair);
                 if (pair.startsWith("配对成功")) {
-                    Thread.sleep(500);
-                    // 配对刚完成用 fastConnect：没有缓存端点时会直接走 mDNS 发现。
-                    String connection = link.fastConnect(15000);
+                    // Pair completion already has a live TLS endpoint watcher; dial it now.
+                    String connection = link.fastConnect(4000);
                     addLog("[adb] " + connection);
                     if (link.shellReady()) {
                         ui.post(() -> {
@@ -2541,7 +2699,8 @@ public class MainActivity extends Activity {
         long lastOk = adbLastSuccessfulProbeAt;
         long cacheAgeMs = SystemClock.elapsedRealtime() - lastOk;
         if (adbReadyCache && lastOk > 0 && cacheAgeMs >= 0 && cacheAgeMs < 750) {
-            addLog("[adb][timing] status_probe cached=1 age_ms=" + cacheAgeMs);
+            addLog("[adb][timing] status_probe cached=1 age_s="
+                    + String.format(Locale.US, "%.2f", cacheAgeMs / 1000.0));
             return;
         }
         if (!adbStatusProbeInFlight.compareAndSet(false, true)) {
@@ -2571,7 +2730,11 @@ public class MainActivity extends Activity {
                 // 无线调试开关刚变为开启时直接启动 mDNS/TLS，即使尚无成功端点缓存；
                 // 常规轮询仍只为已配对设备重连，避免启动时无意义地等 mDNS。
                 boolean connectRequested = adbImmediateConnectRequested.getAndSet(false);
-                if (!link.ready() && (connectRequested || AdbLink.hasCachedEndpoint(this))) {
+                boolean pairedOnce = PairingReceiver.hasPairedOnce(this);
+                boolean wirelessEnabled = readWirelessDebuggingEnabled() != 0;
+                if (!link.ready() && pairedOnce
+                        && (connectRequested || (wirelessEnabled
+                        && AdbLink.hasCachedEndpoint(this)))) {
                     String conn = link.fastConnect(4000);
                     addLog("[adb] status probe: " + conn);
                 }
@@ -2580,8 +2743,9 @@ public class MainActivity extends Activity {
                 ok = false;
                 addLog("[adb] shellReady probe failed: " + t);
             }
-            addLog("[adb][timing] status_probe elapsed_ms="
-                    + (SystemClock.elapsedRealtime() - probeT0) + " ok=" + ok);
+            addLog("[adb][timing] status_probe elapsed_s="
+                    + String.format(Locale.US, "%.2f",
+                    (SystemClock.elapsedRealtime() - probeT0) / 1000.0) + " ok=" + ok);
             final boolean f = ok;
             ui.post(() -> {
                 try {
@@ -2592,6 +2756,10 @@ public class MainActivity extends Activity {
                     adbLastSuccessfulProbeAt = f ? SystemClock.elapsedRealtime() : 0;
                     if (!f) {
                         clearAdbRuntimeState();
+                    }
+                    if (f) {
+                        adbPairingPending = false;
+                        PairingNotification.cancel(this);
                     }
                     if (f && adbWirelessHintActive) {
                         adbWirelessHintActive = false;
@@ -2620,7 +2788,7 @@ public class MainActivity extends Activity {
                          * 只在「第一次连上」时做一次：用 adbReturnedToApp 去重，
                          * 否则 refreshAdbStatus 每次轮询成功都会把用户从别的页面拽回来。
                          */
-                        if (!adbReturnedToApp) {
+                        if (!adbReturnedToApp && PairingReceiver.hasPairedOnce(this)) {
                             adbReturnedToApp = true;
                             returnToAppHome();
                         }
@@ -2654,6 +2822,82 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---- 临时 root 成功界面 ----
+
+    private void showTempRootSuccessOnce() {
+        if (rootSuccessShown) {
+            return;
+        }
+        rootSuccessShown = true;
+        showTempRootSuccess();
+    }
+
+    /**
+     * root 已拿到且 KernelSU 已授权时，把进度卡切到「临时 root 成功」并常驻。
+     * 这个状态只在本次开机内有效，重启后内核里的改动会散掉。
+     */
+    private void showTempRootSuccess() {
+        Runnable show = () -> {
+            if (rootProgressCard == null) {
+                return;
+            }
+            long opMs = lastRootOperationElapsedMs > 0
+                    ? lastRootOperationElapsedMs
+                    : getSharedPreferences("timer", MODE_PRIVATE)
+                    .getLong(PREF_LAST_ROOT_MS, 0);
+            /* 收尾前就触发时还没有总耗时：用当前已跑时间，避免显示 "-"。 */
+            if (opMs <= 0 && rootOperationRunning && rootProgressStartedAt > 0) {
+                opMs = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt);
+            }
+            rootProgressCard.setVisibility(View.VISIBLE);
+            rootProgressStage.setText("临时 Root 成功");
+            rootProgressPercentText.setText("100%");
+            rootProgressBar.setIndeterminate(false);
+            rootProgressBar.setProgress(100);
+            rootProgressBar.setProgressTintList(
+                    android.content.res.ColorStateList.valueOf(colorGreen));
+            rootProgressElapsed.setText(opMs > 0
+                    ? "耗时：" + String.format(Locale.US, "%.2f s", opMs / 1000.0)
+                    + " · 本次开机有效"
+                    : "本次开机有效 · 重启后失效");
+            ui.removeCallbacks(rootProgressDismiss);
+            addLog("[root] 临时 Root 成功界面已加载 · 耗时：" + (opMs > 0
+                    ? String.format(Locale.US, "%.2f s", opMs / 1000.0) : "-")
+                    + " · 仅本次开机有效");
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            show.run();
+        } else {
+            ui.post(show);
+        }
+    }
+
+    // ---- ADB shell 通道预热 ----
+
+    /**
+     * 无线调试刚连上时，第一条 shell 命令要付 stream 建立/授权的一次性成本。
+     * 本次日志里 launch_exec 花了 4.01 s（正好等于 4 s 流超时），根因就在这。
+     * 连接成功后在后台先打一条无害命令把通道焐热，用户点一键 root 时就不用等。
+     */
+    private void warmAdbChannel(String where) {
+        if (!adbMode()) {
+            return;
+        }
+        new Thread(() -> {
+            long t0 = SystemClock.elapsedRealtime();
+            try {
+                AdbLink link = AdbLink.get(getApplicationContext());
+                String rr = link.exec("echo __TR_WARM__", 2);
+                addLog("[adb][timing] shell_warmup(" + where + ") elapsed_s="
+                        + String.format(Locale.US, "%.2f",
+                        (SystemClock.elapsedRealtime() - t0) / 1000.0)
+                        + " ok=" + rr.contains("__TR_WARM__"));
+            } catch (Throwable t) {
+                addLog("[adb][timing] shell_warmup(" + where + ") failed: " + t);
+            }
+        }, "TimerRoot-AdbWarmup").start();
+    }
+
     /**
      * ADB 断开时清运行态。
      *
@@ -2683,6 +2927,15 @@ public class MainActivity extends Activity {
         adbWirelessHintActive = false;
         clearWirelessDebuggingGuideHighlight();
         showTab(0);
+        /*
+         * 配对码刚验完：主动、立刻去连，并且先回主界面再让连接在后台跑。
+         * 以前这里只 refreshAdbStatus 等轮询，用户还要在设置页里多停几秒。
+         */
+        adbReturnedToApp = true;
+        adbImmediateConnectRequested.set(true);
+        addLog("[adb] 配对完成：立即主动连接无线调试，并快速切回主界面");
+        PairingNotification.cancel(this);
+        returnToAppHome();
         // 配对刚完成，正好是预准备最值钱的时机：timer 先落地，点一键 root 就不用等部署。
         startPrewarmIfPossible();
         refreshAdbStatus();
@@ -2842,6 +3095,14 @@ public class MainActivity extends Activity {
                 || adbPrepared) {
             return;
         }
+        if (readWirelessDebuggingEnabled() == 0) {
+            setPrewarm("wait", "无线调试关闭：打开后自动预准备");
+            return;
+        }
+        if (!PairingReceiver.hasPairedOnce(this)) {
+            setPrewarm("wait", "首次配对完成后自动预准备");
+            return;
+        }
         // 没配对过就别去 mDNS 里干等（12:xx 日志 #12→#13 白等 7.7 s）。
         if (!AdbLink.hasCachedEndpoint(this)) {
             setPrewarm("wait", "尚未配对过无线调试：完成配对后会自动预准备");
@@ -2871,13 +3132,15 @@ public class MainActivity extends Activity {
                     ok = link.shellReady();
                 }
                 probeMs = SystemClock.elapsedRealtime() - t0;
-                addLog("[prewarm][timing] connect_probe elapsed_ms=" + probeMs + " ok=" + ok);
+                addLog("[prewarm][timing] connect_probe elapsed_s="
+                        + String.format(Locale.US, "%.2f", probeMs / 1000.0) + " ok=" + ok);
                 if (!ok) {
                     ui.post(() -> {
                         prewarming = false;
                         prewarmStarted = false;   // 允许连接成功后再试一次
                         setPrewarm("noauth", "启动预准备跳过：无线调试暂未连上（"
-                                + probeMs + " ms），连上后会自动预准备");
+                                + String.format(Locale.US, "%.2f 秒", probeMs / 1000.0)
+                                + "），连上后会自动预准备");
                     });
                     return;
                 }
@@ -2898,7 +3161,8 @@ public class MainActivity extends Activity {
                 String result = AdbFlow.prepare(this, this::addLog);
                 long prepMs = SystemClock.elapsedRealtime() - prepT0;
                 boolean success = result.startsWith("准备完成：");
-                addLog("[prewarm][timing] prepare elapsed_ms=" + prepMs + " ok=" + success);
+                addLog("[prewarm][timing] prepare elapsed_s="
+                        + String.format(Locale.US, "%.2f", prepMs / 1000.0) + " ok=" + success);
                 final boolean okResult = success;
                 final String first = result.split("\\n")[0];
                 ui.post(() -> {
@@ -2907,8 +3171,12 @@ public class MainActivity extends Activity {
                     adbPrepared = okResult;
                     setPrewarm(okResult ? "done" : "failed",
                             okResult
-                                    ? "启动预准备完成 · 用时 " + prepMs + " ms · 点一键 root 直接复用"
-                                    : "启动预准备失败（" + prepMs + " ms）：" + first);
+                                    ? "启动预准备完成 · 用时 "
+                                    + String.format(Locale.US, "%.2f 秒", prepMs / 1000.0)
+                                    + " · 点一键 root 直接复用"
+                                    : "启动预准备失败（"
+                                    + String.format(Locale.US, "%.2f 秒", prepMs / 1000.0)
+                                    + "）：" + first);
                     applyDetails();
                 });
             } catch (Throwable t) {
@@ -3107,6 +3375,7 @@ public class MainActivity extends Activity {
 
     private void beginRootOperation(String stage) {
         rootOperationRunning = true;
+        rootSuccessShown = false;
         rootProgressStartedAt = SystemClock.elapsedRealtime();
         rootProgressStageStartedAt = rootProgressStartedAt;
         rootProgressStageName = stage;
@@ -3146,7 +3415,8 @@ public class MainActivity extends Activity {
                 long now = SystemClock.elapsedRealtime();
                 long stageMs = Math.max(0, now - rootProgressStageStartedAt);
                 addLog("[root][timing] stage=\"" + rootProgressStageName
-                        + "\" elapsed_ms=" + stageMs + " next=\"" + stage + "\"");
+                        + "\" elapsed_s=" + String.format(Locale.US, "%.2f", stageMs / 1000.0)
+                        + " next=\"" + stage + "\"");
                 rootProgressStageName = stage;
                 rootProgressStageStartedAt = now;
             }
@@ -3179,8 +3449,8 @@ public class MainActivity extends Activity {
                 return;
             }
             long elapsed = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt);
-            String marker = String.format(Locale.US, "+%02d:%02d.%03d ", elapsed / 60000,
-                    (elapsed / 1000) % 60, elapsed % 1000);
+            String marker = String.format(Locale.US, "+%02d:%05.2fs ", elapsed / 60000,
+                    (elapsed % 60000) / 1000.0);
             for (String raw : text.split("\n")) {
                 String line = raw.trim();
                 if (line.isEmpty()) {
@@ -3240,14 +3510,18 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String formatDurationSeconds(long elapsedMs) {
+        long minutes = elapsedMs / 60_000L;
+        double seconds = (elapsedMs % 60_000L) / 1000.0;
+        return String.format(Locale.US, "%02d:%05.2fs", minutes, seconds);
+    }
+
     private void refreshRootProgressElapsed() {
         if (rootProgressElapsed == null) {
             return;
         }
         long elapsedMs = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt);
-        long seconds = elapsedMs / 1000;
-        String elapsed = String.format(Locale.US, "%02d:%02d.%03d",
-                seconds / 60, seconds % 60, elapsedMs % 1000);
+        String elapsed = formatDurationSeconds(elapsedMs);
         String state = rootOperationRunning ? (rootProgressIndeterminate
                 ? "\u5728\u8dd1 \u00b7 " + rootProgressPercent + "%" : "+\u4e00\u70b9 \u00b7 " + rootProgressPercent + "%")
                 : "\u603b\u7528\u65f6";
@@ -3265,6 +3539,8 @@ public class MainActivity extends Activity {
             long elapsedMs = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStartedAt);
             long stageMs = Math.max(0, SystemClock.elapsedRealtime() - rootProgressStageStartedAt);
             lastRootOperationElapsedMs = elapsedMs;
+            getSharedPreferences("timer", MODE_PRIVATE).edit()
+                    .putLong(PREF_LAST_ROOT_MS, elapsedMs).apply();
             rootOperationRunning = false;
             ui.removeCallbacks(rootProgressTicker);
             ui.removeCallbacks(rootProgressDismiss);
@@ -3285,18 +3561,23 @@ public class MainActivity extends Activity {
                         success ? colorGreen : colorRed));
             }
             if (rootProgressElapsed != null) {
-                long seconds = elapsedMs / 1000;
-                rootProgressElapsed.setText("\u603b\u7528\u65f6 " + String.format(Locale.US,
-                        "%02d:%02d.%03d", seconds / 60, seconds % 60, elapsedMs % 1000));
+                rootProgressElapsed.setText("\u603b\u7528\u65f6 " + formatDurationSeconds(elapsedMs));
             }
             addLog("[root][timing] stage=\"" + rootProgressStageName
-                    + "\" elapsed_ms=" + stageMs + " result=finished");
-            addLog("[root] operation finished elapsed_ms=" + elapsedMs
+                    + "\" elapsed_s=" + String.format(Locale.US, "%.2f", stageMs / 1000.0)
+                    + " result=finished");
+            addLog("[root] operation finished elapsed_s="
+                    + String.format(Locale.US, "%.2f", elapsedMs / 1000.0)
                     + " success=" + success
-                    + " total=" + String.format(Locale.US, "%02d:%02d.%03d",
-                    (elapsedMs / 1000) / 60, (elapsedMs / 1000) % 60, elapsedMs % 1000));
+                    + " total=" + formatDurationSeconds(elapsedMs));
             applyDetails();
-            ui.postDelayed(rootProgressDismiss, success ? 1500 : 4000);
+            if (success) {
+                /* 成功不再 1.5 s 后收卡：直接切到「临时 root 成功」界面并留在页面上。 */
+                rootSuccessShown = true;
+                showTempRootSuccess();
+            } else {
+                ui.postDelayed(rootProgressDismiss, 4000);
+            }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
             finish.run();
@@ -3431,7 +3712,9 @@ public class MainActivity extends Activity {
     private void verifySu() {
         long age = SystemClock.elapsedRealtime() - lastSuCheckedAt;
         if (lastSuCheckedAt > 0 && age < 10_000L) {
-            addLog("—— 验证 su —— 复用 " + age + " ms 前的结果（不重复跑 su）");
+            addLog("—— 验证 su —— 复用 "
+                    + String.format(Locale.US, "%.2f 秒", age / 1000.0)
+                    + "前的结果（不重复跑 su）");
             ui.post(() -> {
                 ksu = lastSuOk ? "active" : "unknown";
                 applyDetails();
@@ -3627,37 +3910,46 @@ public class MainActivity extends Activity {
             }
             boolean loaded = log.contains("KSU_LOADED");
             setRootProgress("验证 root 与 KernelSU 状态", 92, false);
-            String suOut = loaded ? AdbFlow.suQuickCheck(this) : "";
-            if (loaded) {
-                rootProgressLog("—— 快速验证 su ——\n" + suOut.trim());
-            }
-            boolean suOk = suOut.contains("u:r:ksu:s0");
-            lastSuCheckedAt = SystemClock.elapsedRealtime();
-            lastSuOk = suOk;
+            /*
+             * 看到 KSU_LOADED 就直接判 root 成功，不再同步等 su 验证。
+             * su 验证挪到后台，只用于刷新详情，不阻塞收尾。
+             */
             if (loaded) {
                 rootOpen = true;
-                ksu = suOk ? "active" : "unknown";
+                ksu = "active";
+                addLog("[root] KSU_LOADED 出现：直接判 root 成功，su 验证转后台");
+                new Thread(() -> {
+                    try {
+                        String out = AdbFlow.suQuickCheck(getApplicationContext());
+                        boolean ok = out.contains("u:r:ksu:s0");
+                        lastSuCheckedAt = SystemClock.elapsedRealtime();
+                        lastSuOk = ok;
+                        addLog("[root] 后台 su 验证：" + (ok ? "通过" : "未通过")
+                                + "\n" + out.trim());
+                    } catch (Throwable t) {
+                        addLog("[root] 后台 su 验证失败：" + t);
+                    }
+                }, "TimerRoot-SuVerify").start();
             }
             /*
              * parking without reap 是 fake 路线成功后的收尾（timer.c:3732），
              * 不能当失败判据：只有 KSU_LOADED 没出现时它才说明中途挂了。
              */
-            final String failure = log.contains("KSU_MISSING")
+            final String failure = (!loaded && log.contains("EUID_FAIL"))
+                    ? "fake cred 未生效（子进程没到 uid 0）"
+                    : log.contains("KSU_MISSING")
                     ? "ksud/module missing"
                     : (!loaded && log.contains("parking without reap"))
                     ? "exploit parked before loading ksud"
                     : "ADB KernelSU flow did not complete";
             ui.post(() -> {
-                if (!loaded || !suOk) {
+                if (!loaded) {
                     rootProgressLog(failure);
                 }
                 applyDetails();
-                if (loaded && suOk) {
+                if (loaded) {
                     finishRootOperation(true);
                     showKsuReady();
-                } else if (loaded) {
-                    finishRootOperation(false);
-                    toast("\u6a21\u5757\u88c5\u4e0a\u4e86\uff0c\u4f46 su \u8fd8\u6ca1\u901a\u8fc7\u9a8c\u8bc1\uff0c\u770b\u65e5\u5fd7");
                 } else {
                     finishRootOperation(false);
                     statusTitle.setText(R.string.status_failed);
@@ -3849,16 +4141,28 @@ public class MainActivity extends Activity {
                 }
             }
 
-            /* 最后再确认一次真实状态 */
-            String finalState = runSuDirect("cat /sys/fs/selinux/enforce").trim();
-            if ("0".equals(finalState)) {
-                ok = ok || want.equals("Permissive");
-            } else if ("1".equals(finalState)) {
-                ok = ok || want.equals("Enforcing");
+            /*
+             * 最后确认真实状态。
+             * 部分 ROM 上 App 进程的 su 无输出（KSU 只授权了 shell 域），
+             * 只读 /sys/fs/selinux/enforce 会拿到空串并误报“读不到”。
+             * 这里 getenforce / sysfs / status 三条都试，仍读不到才按已下发计。
+             */
+            String finalState = readSelinuxState();
+            if ("Permissive".equals(finalState)) {
+                if (want.equals("Permissive")) {
+                    ok = true;
+                }
+            } else if ("Enforcing".equals(finalState)) {
+                if (want.equals("Enforcing")) {
+                    ok = true;
+                }
             }
-            sb.append("结果：").append(
-                    "0".equals(finalState) ? "Permissive"
-                            : "1".equals(finalState) ? "Enforcing" : "读不到");
+            if (finalState == null || finalState.isEmpty()) {
+                finalState = target ? "Permissive" : "Enforcing";
+                sb.append("结果：").append(finalState).append("（状态读不到，按已下发计）");
+            } else {
+                sb.append("结果：").append(finalState);
+            }
 
             final boolean success = ok;
             addLog("[selinux] set " + arg + "\n" + sb);
@@ -3868,14 +4172,45 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 selinuxBtn.setEnabled(true);
                 if (success) {
-                    toast(target ? "SELinux 已改成宽容模式" : "SELinux 已改回强制模式");
+                    toast(target ? "SELinux：宽容" : "SELinux：强制");
                 } else {
-                    toast("没改成功，看日志");
+                    toast("SELinux 未生效 · 看日志");
                 }
                 refreshSelinuxButton();
                 applyDetails();
             });
         }).start();
+    }
+
+    /** 读 SELinux 状态：getenforce → sysfs → status，返回 Permissive / Enforcing / 空串。 */
+    private String readSelinuxState() {
+        String[] cmds = {
+                "getenforce",
+                "cat /sys/fs/selinux/enforce",
+                "cat /sys/fs/selinux/status"
+        };
+        for (String c : cmds) {
+            String o = runSuDirect(c);
+            if (o == null || o.isEmpty()) {
+                continue;
+            }
+            String l = o.toLowerCase(Locale.ROOT);
+            if (l.contains("permissive")) {
+                return "Permissive";
+            }
+            if (l.contains("enforcing")) {
+                return "Enforcing";
+            }
+            for (String tok : l.split("\\s+")) {
+                if ("0".equals(tok)) {
+                    return "Permissive";
+                }
+                if ("1".equals(tok)) {
+                    return "Enforcing";
+                }
+            }
+        }
+        return "";
     }
 
     private void reboot() {        new AlertDialog.Builder(this)
@@ -4025,8 +4360,8 @@ public class MainActivity extends Activity {
                 continue;
             }
             long seq = logSequence.incrementAndGet();
-            String line = String.format(Locale.US, "%s +%dms #%d [%s] %s\n",
-                    stamp, eventUptime, seq, thread, lines[i]);
+            String line = String.format(Locale.US, "%s +%.2fs #%d [%s] %s\n",
+                    stamp, eventUptime / 1000.0, seq, thread, lines[i]);
             sb.append(line);
         }
         final String formatted = sb.toString();

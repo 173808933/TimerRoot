@@ -2,6 +2,8 @@ package com.kpgc.timerroot.adb;
 
 import android.content.Context;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -36,6 +38,12 @@ import io.github.muntashirakon.adb.android.AdbMdns;
 public final class AdbLink extends AbsAdbConnectionManager {
 
     private static final String TAG = "TimerRootAdb";
+    private static final long DEFAULT_CONNECTION_TIMEOUT_MS = 25_000L;
+    private static final long CACHED_PORT_PROBE_TIMEOUT_MS = 400L;
+    private static final long CACHED_CONNECT_TIMEOUT_MS = 2_500L;
+    private static final long MDNS_CONNECT_TIMEOUT_MS = 3_500L;
+    private static final long CONNECT_WATCHER_LIFETIME_MS = 60_000L;
+    private static final Handler CONNECT_WATCHER_HANDLER = new Handler(Looper.getMainLooper());
 
     private static AdbLink instance;
 
@@ -49,7 +57,7 @@ public final class AdbLink extends AbsAdbConnectionManager {
         key = ks.key;
         cert = ks.cert;
         setApi(Build.VERSION.SDK_INT);
-        setTimeout(25, TimeUnit.SECONDS);
+        setTimeout(DEFAULT_CONNECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         setHostAddress("127.0.0.1");
         setThrowOnUnauthorised(false);
     }
@@ -104,6 +112,11 @@ public final class AdbLink extends AbsAdbConnectionManager {
     private static volatile long pairSeenAt;
     private static final AtomicInteger pairWatcherGeneration = new AtomicInteger();
 
+    /** Keep the TLS connect endpoint discovery running while Settings enables wireless debugging. */
+    private static volatile AdbMdns connectWatcher;
+    private static final AtomicInteger connectWatcherGeneration = new AtomicInteger();
+    private static Runnable connectWatcherExpiry;
+
     public static void startPairWatcher(Context ctx) {
         stopPairWatcher();
         final int generation = pairWatcherGeneration.get();
@@ -128,6 +141,56 @@ public final class AdbLink extends AbsAdbConnectionManager {
         pairSeenAt = 0;
         AdbMdns m = pairWatcher;
         pairWatcher = null;
+        if (m != null) {
+            try {
+                m.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Start discovery before handing the user to Settings, so the dynamic TLS port is ready
+     * when wireless debugging is toggled on and MainActivity returns to the foreground.
+     */
+    public static synchronized void startConnectWatcher(Context ctx) {
+        stopConnectWatcher();
+        final int generation = connectWatcherGeneration.get();
+        final Context app = ctx.getApplicationContext();
+        try {
+            AdbMdns m = new AdbMdns(app, AdbMdns.SERVICE_TYPE_TLS_CONNECT, (addr, p) -> {
+                if (generation != connectWatcherGeneration.get() || addr == null || p <= 0) {
+                    return;
+                }
+                String host = addr.getHostAddress();
+                rememberEndpoint(app, host, p);
+                Log.i(TAG, "pre-discovered TLS endpoint " + host + ":" + p);
+            });
+            connectWatcher = m;
+            m.start();
+            Runnable expiry = () -> {
+                if (generation == connectWatcherGeneration.get()) {
+                    stopConnectWatcher();
+                }
+            };
+            connectWatcherExpiry = expiry;
+            CONNECT_WATCHER_HANDLER.postDelayed(expiry, CONNECT_WATCHER_LIFETIME_MS);
+            Log.i(TAG, "TLS endpoint watcher started");
+        } catch (Throwable t) {
+            Log.w(TAG, "TLS endpoint watcher failed", t);
+            stopConnectWatcher();
+        }
+    }
+
+    public static synchronized void stopConnectWatcher() {
+        connectWatcherGeneration.incrementAndGet();
+        Runnable expiry = connectWatcherExpiry;
+        connectWatcherExpiry = null;
+        if (expiry != null) {
+            CONNECT_WATCHER_HANDLER.removeCallbacks(expiry);
+        }
+        AdbMdns m = connectWatcher;
+        connectWatcher = null;
         if (m != null) {
             try {
                 m.stop();
@@ -345,31 +408,13 @@ public final class AdbLink extends AbsAdbConnectionManager {
     }
 
     /** 连接端口是「无线调试」主界面显示的那个（和配对端口不是一个）。 */
-    /**
-     * 连接只能走 mDNS：LibADB 的 connect(host,port) 是明文 TCP，
-     * 而 Android 11+ 的无线调试端口是 TLS，只有 autoConnect/connectTls 会做 TLS。
-     */
     public String doConnect() {
-        try {
-            if (connectTls(appCtx, 15000)) {
-                return "已连接（无线调试 TLS，mDNS 发现）";
-            }
-        } catch (Throwable t) {
-            return "连接失败：" + t;
-        }
-        return "连接失败：没发现无线调试服务（确认开发者选项里的无线调试已打开）";
+        return fastConnect(15_000L);
     }
 
-    /** 限时版：预准备和状态探测不应该各等 15 秒。 */
+    /** 限时版：预准备和状态探测共享一个总连接预算。 */
     public String doConnect(long timeoutMs) {
-        try {
-            if (connectTls(appCtx, timeoutMs)) {
-                return "已连接（无线调试 TLS，mDNS 发现，" + timeoutMs + " ms 上限）";
-            }
-        } catch (Throwable t) {
-            return "连接失败：" + t;
-        }
-        return "连接失败：没发现无线调试服务（确认开发者选项里的无线调试已打开）";
+        return fastConnect(timeoutMs);
     }
 
     public boolean ready() {
@@ -433,6 +478,35 @@ public final class AdbLink extends AbsAdbConnectionManager {
         }
     }
 
+    private enum DirectConnectResult {
+        CONNECTED,
+        PAIRING_REQUIRED,
+        FAILED
+    }
+
+    private DirectConnectResult connectDirectEndpoint(String host, int port, long timeoutMs) {
+        DirectConnectResult result = DirectConnectResult.FAILED;
+        setTimeout(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+        try {
+            if (connect(host, port) || ready()) {
+                rememberEndpoint(appCtx, host, port);
+                stopConnectWatcher();
+                result = DirectConnectResult.CONNECTED;
+            }
+        } catch (io.github.muntashirakon.adb.AdbPairingRequiredException e) {
+            Log.i(TAG, "endpoint requires wireless debugging pairing");
+            result = DirectConnectResult.PAIRING_REQUIRED;
+        } catch (Throwable t) {
+            Log.i(TAG, "direct endpoint connect failed: " + t.getClass().getSimpleName());
+        } finally {
+            setTimeout(DEFAULT_CONNECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        }
+        if (result != DirectConnectResult.CONNECTED) {
+            drop();
+        }
+        return result;
+    }
+
     /** mDNS 发现成功后从连接对象取实际端点（mHost / mPort 是私有字段，走反射读）。 */
     private void captureDiscoveredEndpoint() {
         try {
@@ -456,19 +530,92 @@ public final class AdbLink extends AbsAdbConnectionManager {
     }
 
     /**
-     * 快速连接：直接启动 _adb-tls-connect._tcp 的 mDNS 发现并做 TLS 握手。
-     *
-     * 不能用 connect(host, port) 探测缓存端口：LibADB 该方法建立的是明文 ADB，
-     * Android 11+ 无线调试端口要求 TLS；先探明文端口只会白白增加失败往返。
+     * Fast reconnect: validate and dial the saved TLS endpoint first; only fall back to
+     * full mDNS discovery when the port changed or is no longer reachable. LibADB's direct
+     * connect(host, port) path also upgrades A_STLS to TLS in AdbConnection.
      */
-    public String fastConnect(long totalTimeoutMs) {
+    public synchronized String fastConnect(long totalTimeoutMs) {
         long t0 = SystemClock.elapsedRealtime();
-        String result = doConnect(totalTimeoutMs);
-        if (result.startsWith("已连接")) {
-            captureDiscoveredEndpoint();
+        if (ready()) {
+            stopConnectWatcher();
+            Log.i(TAG, "fast connect path=reuse elapsed_s="
+                    + seconds(SystemClock.elapsedRealtime() - t0));
+            return "已连接（复用无线调试 TLS）";
         }
-        Log.i(TAG, "fast TLS/mDNS connect elapsedMs="
-                + (SystemClock.elapsedRealtime() - t0) + " result=" + result);
+        long budgetMs = Math.max(1L, totalTimeoutMs);
+        loadCachedEndpoint();
+        String host = lastConnectHost;
+        int port = lastConnectPort;
+        if (host != null && !host.isEmpty() && port > 0 && port <= 65535) {
+            long elapsed = SystemClock.elapsedRealtime() - t0;
+            long probeMs = Math.max(1L, Math.min(CACHED_PORT_PROBE_TIMEOUT_MS, budgetMs - elapsed));
+            if (reachable(host, port, (int) probeMs)) {
+                long remaining = Math.max(1L, budgetMs - (SystemClock.elapsedRealtime() - t0));
+                long connectTimeout = Math.max(1L, Math.min(CACHED_CONNECT_TIMEOUT_MS, remaining));
+                DirectConnectResult direct = connectDirectEndpoint(host, port, connectTimeout);
+                if (direct == DirectConnectResult.CONNECTED) {
+                    Log.i(TAG, "fast connect path=cached elapsed_s="
+                            + seconds(SystemClock.elapsedRealtime() - t0));
+                    return "已连接（无线调试 TLS，缓存端点直连）";
+                }
+                if (direct == DirectConnectResult.PAIRING_REQUIRED) {
+                    return "连接失败：无线调试尚未完成配对";
+                }
+            } else {
+                Log.i(TAG, "cached endpoint probe failed " + host + ":" + port);
+            }
+
+            // 设置页期间 mDNS watcher 会异步缓存新 TLS 端口。若上次端口已失效，
+            // 重新读取 watcher 刚发现的端点并直连，避免再启动一轮完整 mDNS 等待。
+            String refreshedHost = lastConnectHost;
+            int refreshedPort = lastConnectPort;
+            boolean refreshed = refreshedHost != null && !refreshedHost.isEmpty()
+                    && refreshedPort > 0 && refreshedPort <= 65535
+                    && (!host.equals(refreshedHost) || port != refreshedPort);
+            if (refreshed) {
+                long freshElapsed = SystemClock.elapsedRealtime() - t0;
+                long freshProbeMs = Math.max(1L,
+                        Math.min(CACHED_PORT_PROBE_TIMEOUT_MS, budgetMs - freshElapsed));
+                if (reachable(refreshedHost, refreshedPort, (int) freshProbeMs)) {
+                    long remaining = Math.max(1L, budgetMs - (SystemClock.elapsedRealtime() - t0));
+                    long connectTimeout = Math.max(1L, Math.min(CACHED_CONNECT_TIMEOUT_MS, remaining));
+                    DirectConnectResult direct = connectDirectEndpoint(
+                            refreshedHost, refreshedPort, connectTimeout);
+                    if (direct == DirectConnectResult.CONNECTED) {
+                        Log.i(TAG, "fast connect path=watcher-endpoint elapsed_s="
+                                + seconds(SystemClock.elapsedRealtime() - t0));
+                        return "已连接（无线调试 TLS，预发现端点直连）";
+                    }
+                    if (direct == DirectConnectResult.PAIRING_REQUIRED) {
+                        return "连接失败：无线调试尚未完成配对";
+                    }
+                } else {
+                    Log.i(TAG, "watcher endpoint probe failed "
+                            + refreshedHost + ":" + refreshedPort);
+                }
+            }
+        }
+
+        long elapsed = SystemClock.elapsedRealtime() - t0;
+        long discoveryTimeout = Math.max(1L, budgetMs - elapsed);
+        long handshakeTimeout = Math.max(1L, Math.min(MDNS_CONNECT_TIMEOUT_MS, discoveryTimeout));
+        String result;
+        setTimeout(handshakeTimeout, TimeUnit.MILLISECONDS);
+        try {
+            if (connectTls(appCtx, discoveryTimeout)) {
+                captureDiscoveredEndpoint();
+                stopConnectWatcher();
+                result = "已连接（无线调试 TLS，mDNS 发现）";
+            } else {
+                result = "连接失败：没发现无线调试服务（确认开发者选项里的无线调试已打开）";
+            }
+        } catch (Throwable t) {
+            result = "连接失败：" + t;
+        } finally {
+            setTimeout(DEFAULT_CONNECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        }
+        Log.i(TAG, "fast TLS connect elapsed_s="
+                + seconds(SystemClock.elapsedRealtime() - t0) + " result=" + result);
         return result;
     }
 
@@ -540,7 +687,7 @@ public final class AdbLink extends AbsAdbConnectionManager {
             reader.join(Math.max(1, timeoutSec) * 1000L);
         } catch (Throwable t) {
             long elapsedMs = SystemClock.elapsedRealtime() - startedAt;
-            Log.w(TAG, "shell exec failed elapsedMs=" + elapsedMs + " timeoutSec=" + timeoutSec
+            Log.w(TAG, "shell exec failed elapsed_s=" + seconds(elapsedMs) + " timeout_s=" + timeoutSec
                     + " command=" + abbreviate(cmd, 180), t);
             return "ADB_ERROR:" + t;
         } finally {
@@ -554,15 +701,20 @@ public final class AdbLink extends AbsAdbConnectionManager {
         try {
             String result = out.toString("UTF-8");
             long elapsedMs = SystemClock.elapsedRealtime() - startedAt;
-            Log.i(TAG, "shell exec elapsedMs=" + elapsedMs + " timeoutSec=" + timeoutSec
+            Log.i(TAG, "shell exec elapsed_s=" + seconds(elapsedMs) + " timeout_s=" + timeoutSec
                     + " command=" + abbreviate(cmd, 180) + " resultBytes=" + out.size()
                     + " result=" + abbreviate(result.replace('\n', ' '), 240));
             return result;
         } catch (Throwable t) {
-            Log.w(TAG, "shell exec decode failed elapsedMs="
-                    + (SystemClock.elapsedRealtime() - startedAt) + " command=" + abbreviate(cmd, 180), t);
+            Log.w(TAG, "shell exec decode failed elapsed_s="
+                    + seconds(SystemClock.elapsedRealtime() - startedAt)
+                    + " command=" + abbreviate(cmd, 180), t);
             return "";
         }
+    }
+
+    private static String seconds(long millis) {
+        return String.format(java.util.Locale.US, "%.2f", millis / 1000.0);
     }
 
     private static String abbreviate(String value, int maxLength) {

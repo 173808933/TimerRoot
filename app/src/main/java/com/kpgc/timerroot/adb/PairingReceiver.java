@@ -23,6 +23,8 @@ public class PairingReceiver extends BroadcastReceiver {
 
     public static final String ACTION_PAIR = "com.kpgc.timerroot.action.PAIR";
     public static final String KEY_CODE = "pair_code";
+    private static final String PREF_PAIRING_STATE = "adb_pairing_state";
+    private static final String KEY_PAIRED_ONCE = "paired_once";
     private static final int PAIR_TIMEOUT_SEC = 12;
 
     /** Activity 在前台时挂上来收日志；为 null 就只写通知。 */
@@ -76,8 +78,8 @@ public class PairingReceiver extends BroadcastReceiver {
                     paired = pair.startsWith("配对成功");
                     Log.i(TAG, "pair result: " + pair);
                     if (paired) {
-                        Thread.sleep(500);
-                        conn = link.doConnect();
+                        PairingNotification.cancel(app);
+                        conn = link.fastConnect(4000);
                         connected = link.shellReady();
                     }
                 }
@@ -89,14 +91,19 @@ public class PairingReceiver extends BroadcastReceiver {
                 if (!conn.isEmpty()) {
                     log("[adb] " + conn);
                 }
+                if (paired) {
+                    app.getSharedPreferences(PREF_PAIRING_STATE, Context.MODE_PRIVATE)
+                            .edit().putBoolean(KEY_PAIRED_ONCE, true).commit();
+                }
                 String result = pair + (conn.isEmpty() ? "" : "\n" + conn);
                 try {
                     PairingNotification.result(app, connected, paired, result);
                 } catch (Throwable t) {
                     Log.w(TAG, "could not publish pairing result", t);
                 }
-                if (connected) {
-                    bringMainToFront(app);
+                if (paired) {
+                    bringMainToFront(app, connected
+                            ? MainActivity.ACTION_ADB_CONNECTED : MainActivity.ACTION_ADB_PAIRED);
                 }
                 try {
                     AdbLink.stopPairWatcher();
@@ -108,10 +115,16 @@ public class PairingReceiver extends BroadcastReceiver {
         }).start();
     }
 
-    private static void bringMainToFront(Context context) {
+    public static boolean hasPairedOnce(Context context) {
+        return context.getApplicationContext()
+                .getSharedPreferences(PREF_PAIRING_STATE, Context.MODE_PRIVATE)
+                .getBoolean(KEY_PAIRED_ONCE, false);
+    }
+
+    private static void bringMainToFront(Context context, String action) {
         try {
             Intent i = new Intent(context, MainActivity.class)
-                    .setAction(MainActivity.ACTION_ADB_CONNECTED)
+                    .setAction(action)
                     .setPackage(context.getPackageName())
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                             | Intent.FLAG_ACTIVITY_CLEAR_TOP
