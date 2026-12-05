@@ -3929,8 +3929,12 @@ public class MainActivity extends Activity {
                  * 11 -> 12：writeConf 先删再写（修 timer.conf EACCES）
                  * 12 -> 13：内置 6.1.157（X7U ColorOS 17）conf
                  * 13 -> 14：快速 su 验证 + 日志尾部轮询
+                 * 14 -> 15：suQuickCheck(18) / readLogTail(19) / cleanupTemp(20)
+                 *            / listArchived(21) / exportArchived(22) / archiveConfNow(23)
+                 *            前几项当时漏加了，这里一次补齐——否则升级后手里还握着
+                 *            旧 binder，调新方法直接 unknown transaction。
                  */
-                .version(14);
+                .version(15);
     }
 
     /** 当前 UI 上的全部日志（导出和复制都用它）。 */
