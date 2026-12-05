@@ -288,7 +288,21 @@ class BootImageParser {
                     ((image[o + 1].toLong() and 0xFF) shl 8) or
                     ((image[o + 2].toLong() and 0xFF) shl 16) or
                     ((image[o + 3].toLong() and 0xFF) shl 24)
-            return w == 0xd503233fL || w == 0xd503245fL
+            /*
+             * 函数开头不止 paciasp/bti 两种：
+             *   CFI/BTI 构建：paciasp / bti c / bti j / bti jc
+             *   普通构建：  stp x29,x30,[sp,#-imm]! / sub sp,sp,#imm / mov x29,sp
+             * 0.93 只认前两种，会把没开 CFI 的内核误判成"符号错位"，
+             * 结果整份推导被拒——0.85 能用的机器升级后反而推不出来。
+             */
+            return when {
+                w == 0xd503233fL || w == 0xd503245fL -> true   // paciasp / bti c
+                w == 0xd503249fL || w == 0xd50324dfL -> true   // bti j / bti jc
+                (w and 0xFFC07FFFL) == 0xA9807BFDL -> true     // stp x29,x30,[sp,#-imm]!
+                (w and 0xFF8003FFL) == 0xD10003FFL -> true     // sub sp,sp,#imm
+                w == 0x910003FDL -> true                        // mov x29,sp
+                else -> false
+            }
         }
 
         var landed = 0
