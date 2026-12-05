@@ -866,6 +866,13 @@ public class MainActivity extends Activity {
         diag.addView(spacerX(8));
         diag.addView(toolPill(R.string.tool_clean, v -> cleanupTemp()), rowParams());
         card.addView(diag);
+        card.addView(spacer(8));
+
+        // 配置类：本机跑通过的 conf 存档（跑通一次就存，省得再找全量包）
+        LinearLayout arc = new LinearLayout(this);
+        arc.setOrientation(LinearLayout.HORIZONTAL);
+        arc.addView(toolPill(R.string.tool_archive, v -> showArchived()), rowParams());
+        card.addView(arc);
         card.addView(spacer(12));
 
         // 日志类：上次日志才有用（当前日志在「日志」页）
@@ -2973,6 +2980,91 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    /**
+     * 本机已跑通的 conf 存档。
+     *
+     * 跑通（拿到 uid=0）那一刻，服务端会自动把生效的 conf 存进 App 私有目录，
+     * 所以这里只是查看/导出。导出到 /sdcard/Download 是为了能把客户机上
+     * 攒出来的 conf 回传，合进下一版内置包。
+     */
+    private void showArchived() {
+        if (service == null) {
+            toast("服务未连接，先点「开始提权」或「重新准备」");
+            return;
+        }
+        try {
+            String raw = service.listArchived();
+            if (raw == null || raw.trim().isEmpty()) {
+                new AlertDialog.Builder(this)
+                        .setTitle("已存档配置")
+                        .setMessage("还没有存档。\n\n"
+                                + "成功拿到 root 后，App 会自动把当前生效的 conf 存一份到"
+                                + "\nDownload/TimerRootConfs/ ，"
+                                + "下次准备直接复用它，不必再去找全量包链接。\n\n"
+                                + "这个目录用文件管理器就能看到，可以直接拷走回传。")
+                        .setPositiveButton("知道了", null)
+                        .show();
+                return;
+            }
+            String[] rows = raw.split("\n");
+            String[] labels = new String[rows.length];
+            final String[] releases = new String[rows.length];
+            for (int i = 0; i < rows.length; i++) {
+                String[] p = rows[i].split("\\|");
+                releases[i] = p[0];
+                String model = p.length > 1 ? p[1] : "";
+                long saved = 0;
+                if (p.length > 2) {
+                    try {
+                        saved = Long.parseLong(p[2]);
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                String kb = p.length > 3 ? (Long.parseLong(p[3]) / 1024) + " KB" : "";
+                String when = saved > 0
+                        ? new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+                                .format(new java.util.Date(saved))
+                        : "";
+                labels[i] = p[0] + "\n" + model + "   " + when + "   " + kb;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("已跑通的配置（点一下导出到 Download）")
+                    .setItems(labels, (d, i) -> {
+                        try {
+                            String path = service.exportArchived(releases[i]);
+                            addLog("导出存档：" + path);
+                            toast(path);
+                        } catch (Throwable t) {
+                            toast("导出失败：" + t);
+                        }
+                    })
+                    .setPositiveButton("关闭", null)
+                    .show();
+        } catch (Throwable t) {
+            toast("读取存档失败：" + t);
+        }
+    }
+
+    /**
+     * 拿到 root 之后统一做一次 conf 存档（后台执行，失败不影响主流程）。
+     *
+     * 走 ADB 直连时 service 可能没起来，那就不存——不能为了存档去拉起服务。
+     */
+    private void archiveConfQuietly() {
+        if (service == null) {
+            return;
+        }
+        new Thread(() -> {
+            try {
+                String r = service.archiveConfNow();
+                if (r != null && r.startsWith("已存档")) {
+                    addLog("[conf] " + r);
+                }
+            } catch (Throwable ignored) {
+            }
+        }, "TimerRoot-Archive").start();
+    }
+
     private void toast(String text) {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
@@ -3228,6 +3320,7 @@ public class MainActivity extends Activity {
                 if (ok) {
                     rootOpen = true;
                     adbPrepared = true;
+                    archiveConfQuietly();
                 } else if (out.startsWith("未获得 root") || out.startsWith("打开 root Shell 失败")) {
                     rootOpen = false;
                 }
@@ -3474,6 +3567,7 @@ public class MainActivity extends Activity {
                     if (ok) {
                         // fake 那条跑通就说明 rootd 已经在监听，root 是确实拿到的
                         rootOpen = true;
+                        archiveConfQuietly();
                         applyDetails();
                         refreshDetails();
                         if (suOk) {
@@ -3519,6 +3613,7 @@ public class MainActivity extends Activity {
             lastSuOk = suOk;
             if (loaded) {
                 rootOpen = true;
+                archiveConfQuietly();
                 ksu = suOk ? "active" : "unknown";
             }
             /*

@@ -30,4 +30,10 @@ interface IUserService {
      * 编号 20：18/19 已被 suQuickCheck / readLogTail 占用。
      */
     String cleanupTemp() = 20;
+    /** 列出本机已跑通的 conf 存档，每行 `release|model|savedAt|bytes`。 */
+    String listArchived() = 21;
+    /** 把某份存档复制到 /sdcard/Download，返回落地路径（便于回传归档）。 */
+    String exportArchived(String release) = 22;
+    /** 立即把当前生效的 conf 存一份（任何一条路径拿到 uid=0 后都该调一次）。 */
+    String archiveConfNow() = 23;
 }

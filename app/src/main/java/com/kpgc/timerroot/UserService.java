@@ -25,7 +25,7 @@ import java.util.zip.ZipFile;
 public class UserService extends IUserService.Stub {
 
     /** 服务端版本标记：用来判断当前跑的 UserService 是不是新装的那份。 */
-    private static final String BUILD = "0.93";
+    private static final String BUILD = "0.94";
     private static final String PKG = "com.kpgc.timerroot";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
@@ -108,9 +108,13 @@ public class UserService extends IUserService.Stub {
                 /*
                  * 选 conf 的优先级：
                  *   1) 用户导入的 /data/local/tmp/conf.d/<release>.conf
-                 *   2) APK 内置的 assets/conf/
-                 * 两者都要求 release 与 uname -r 逐字相同 —— 拿别的内核偏移
+                 *   2) **本机跑通过的存档**（files/conf-archive/<release>.conf）
+                 *   3) APK 内置的 assets/conf/
+                 * 三者都要求 release 与 uname -r 逐字相同 —— 拿别的内核偏移
                  * 去写内存是 panic，不是"大概能用"。
+                 *
+                 * 第 2 条是 0.94 加的：推导一次、跑通一次，就把 conf 存下来，
+                 * 以后同一台机器直接复用，不必再去找全量包链接。
                  */
                 byte[] fallbackData = null;
                 String builtinSeen = null;
@@ -121,6 +125,21 @@ public class UserService extends IUserService.Stub {
                     }
                     if (fallbackData != null && fallbackData.length > 0) {
                         confPicked = imported;
+                    }
+                }
+                if (confPicked == null) {
+                    String archived = pickArchivedConf(release);
+                    if (archived != null) {
+                        /*
+                         * 直接用 cp 落到标准路径，不经过 Java 读字符串：
+                         * 用户导入的 conf 可能是 GBK 注释，走 String 会被改写。
+                         */
+                        String cp = shell("cp -f " + shq(archived) + " " + CONF
+                                + " 2>&1; echo __cp:$?");
+                        if (cp.contains("__cp:0")) {
+                            confPath = CONF;
+                            confPicked = "archived:" + archived;
+                        }
                     }
                 }
                 java.util.Enumeration<? extends ZipEntry> en = zf.entries();
@@ -159,7 +178,10 @@ public class UserService extends IUserService.Stub {
                             + " 匹配的配置；内置 " + (builtinSeen == null ? "无" : builtinSeen)
                             + "，可用「导入配置」补一份）";
                 }
-                confPath = writeConf(fallbackData);
+                if (!confPicked.startsWith("archived:")) {
+                    // 存档那份已经 cp 到 CONF 了，重复写会多一次失败窗口
+                    confPath = writeConf(fallbackData);
+                }
             }
             String carried = backupPreviousLog();
             return "已安装 " + new File(BIN).length() + " 字节，release=" + release
@@ -312,6 +334,9 @@ public class UserService extends IUserService.Stub {
                 out.append(line).append('\n');
                 if (!rooted && line.contains("uid=0(root)")) {
                     rooted = true;
+                    // 到这里链路已经在这台机器上真实跑通了：把生效的 conf 存一份，
+                    // 以后不用再推导、不用再找全量包。放在 break 之前，确保拿到。
+                    archiveCurrentConf();
                     // shell 启动时紧接着还会打 Uid/Gid/Cap 和 SELinux 上下文，
                     // 立刻 break 会把这几行丢掉，留 1.2 秒收尾。
                     grace = System.currentTimeMillis() + 1200;
@@ -473,6 +498,157 @@ public class UserService extends IUserService.Stub {
      * 在 /data/local/tmp/conf.d 里找 release 与 uname -r 完全一致的那份。
      * 用 grep 一次拿到「路径:声明」，避免逐个读文件。
      */
+    /**
+     * 已跑通的 conf 存档。
+     *
+     * 动机：推导一份 conf 必须拿到整包 OTA（几个 GB）或 boot.img，
+     * 而那串链接会过期、也经常找不到。既然这台机器已经用某份 conf
+     * 真实拿到了 uid=0，它就是这台机器最好的配置——存下来即可。
+     *
+     * 存到 App 私有目录（/data/user/0/<pkg>/files/conf-archive/），
+     * 不受 /data/local/tmp 被清、被 restorecon、或 conf.d 丢失的影响。
+     */
+    /**
+     * 已跑通的 conf 存档。
+     *
+     * 放在 /sdcard 而不是 App 私有目录，原因有两个：
+     *   1. UserService 在 Shizuku 下以 shell(2000) 跑，连 /data/user/0/<pkg> 都进不去；
+     *   2. 存档要能被再次读取（install 时选 conf），只有同一个 shell 身份能读写同一个位置。
+     * 放 Download 下还有个好处：用户能直接把文件拷走回传，不用 adb pull。
+     *
+     * 主目录不可用时退回 /data/local/tmp（重启可能被清，聊胜于无）。
+     */
+    private static final String ARCHIVE_PRIMARY = "/sdcard/Download/TimerRootConfs";
+    private static final String ARCHIVE_FALLBACK = "/data/local/tmp/conf-archive";
+
+    /** 返回实际可用的存档目录（每次都探一次，/sdcard 可能还没挂载）。 */
+    private String archiveDir() {
+        String r = shell("mkdir -p " + ARCHIVE_PRIMARY + " 2>/dev/null; "
+                + "[ -w " + ARCHIVE_PRIMARY + " ] && echo A || echo B");
+        if (r.contains("A")) {
+            return ARCHIVE_PRIMARY;
+        }
+        shell("mkdir -p " + ARCHIVE_FALLBACK + " 2>/dev/null");
+        return ARCHIVE_FALLBACK;
+    }
+
+    private static String shq(String s) {
+        return s == null ? "''" : "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    /** 存档里有这个 release 就返回它的路径。 */
+    private String pickArchivedConf(String release) {
+        String dir = archiveDir();
+        String path = dir + "/" + release + ".conf";
+        String r = shell("[ -s " + shq(path) + " ] && echo __has");
+        return r.contains("__has") ? path : null;
+    }
+
+    /**
+     * 拿到 uid=0 之后调用：把当前生效的 conf 存一份。
+     *
+     * 只认 confPath 里真实存在的文件 —— 不做"从 assets 再复制一遍"，
+     * 避免把没跑通的配置误标成已验证。
+     */
+    private void archiveCurrentConf() {
+        try {
+            String text = shell("cat " + confPath + " 2>/dev/null");
+            Matcher m = Pattern.compile("(?m)^\\s*release\\s*=\\s*\"([^\"]+)\"").matcher(text);
+            if (!m.find()) {
+                return;
+            }
+            String release = m.group(1);
+            String dir = archiveDir();
+            String dst = dir + "/" + release + ".conf";
+            String r = shell("cp -f " + confPath + " " + shq(dst) + " 2>&1; echo __cp:$?");
+            if (!r.contains("__cp:0")) {
+                android.util.Log.w("TimerRoot", "conf 存档失败：" + r.trim());
+                return;
+            }
+            String meta = "release=" + release
+                    + "\nmodel=" + android.os.Build.MODEL
+                    + "\nbuild=" + android.os.Build.DISPLAY
+                    + "\nsaved_at=" + System.currentTimeMillis()
+                    + "\nfrom=" + confPath + "\n";
+            shell("printf '%s' " + shq(meta) + " > " + shq(dir + "/" + release + ".meta") + " 2>/dev/null");
+            shell("ls -1t " + dir + "/*.conf 2>/dev/null | tail -n +21 | xargs -r rm -f 2>/dev/null");
+            android.util.Log.i("TimerRoot", "conf 已存档：" + dst);
+        } catch (Throwable t) {
+            android.util.Log.w("TimerRoot", "conf 存档失败：" + t);
+        }
+    }
+
+    @Override
+    public String listArchived() {
+        String dir = archiveDir();
+        String listing = shell("ls -1 " + dir + "/*.conf 2>/dev/null");
+        if (listing.trim().isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String path : listing.split("\n")) {
+            path = path.trim();
+            if (!path.endsWith(".conf")) {
+                continue;
+            }
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            String release = name.substring(0, name.length() - ".conf".length());
+            String meta = shell("cat " + shq(dir + "/" + release + ".meta") + " 2>/dev/null");
+            String model = "";
+            long saved = 0;
+            for (String line : meta.split("\n")) {
+                if (line.startsWith("model=")) {
+                    model = line.substring(6).trim();
+                } else if (line.startsWith("saved_at=")) {
+                    try {
+                        saved = Long.parseLong(line.substring(9).trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            String size = shell("stat -c %s " + shq(path) + " 2>/dev/null").trim();
+            if (size.isEmpty()) {
+                size = "0";
+            }
+            sb.append(release).append('|').append(model).append('|')
+                    .append(saved).append('|').append(size).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    @Override
+    public String exportArchived(String release) {
+        if (release == null || release.isEmpty() || release.contains("/")) {
+            return "release 非法";
+        }
+        String dir = archiveDir();
+        String src = dir + "/" + release + ".conf";
+        String dest = "/sdcard/Download/conf-" + release + ".conf";
+        String r = shell("[ -s " + shq(src) + " ] && cp -f " + shq(src) + " " + shq(dest)
+                + " 2>&1; echo __cp:$?");
+        if (!r.contains("__cp:0")) {
+            return "导出失败：" + r.trim();
+        }
+        return dest;
+    }
+
+    @Override
+    public String archiveConfNow() {
+        if (!new File(confPath).isFile()) {
+            return "跳过：当前没有生效的 conf";
+        }
+        archiveCurrentConf();
+        String dir = archiveDir();
+        String newest = shell("ls -1t " + dir + "/*.conf 2>/dev/null | head -n 1").trim();
+        if (newest.isEmpty()) {
+            return "跳过：存档里没有可用文件";
+        }
+        String name = newest.substring(newest.lastIndexOf('/') + 1);
+        String size = shell("stat -c %s " + shq(newest) + " 2>/dev/null").trim();
+        return "已存档 " + name + "（" + size + " 字节）";
+    }
+
+
     private String pickExternalConf(String release) {
         String listing = shell("mkdir -p " + CONFDIR + " 2>/dev/null; "
                 + "grep -H '^[[:space:]]*release[[:space:]]*=' " + CONFDIR

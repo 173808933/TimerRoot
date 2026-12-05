@@ -62,6 +62,7 @@
     <string name="tool_selfcheck">看上次日志</string>
     <string name="tool_lastlog">上次日志</string>
     <string name="tool_clean">清理临时文件</string>
+    <string name="tool_archive">已存档配置</string>
     <string name="tool_rootcmd">root 命令</string>
     <string name="tool_shizuku">打开 Shizuku</string>
 
