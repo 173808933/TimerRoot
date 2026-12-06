@@ -28,7 +28,8 @@ public final class AdbFlow {
     private static final String KSUD_OVERRIDE = TMP + "/ksud.pkg.override";
     private static final String[] KSU_PACKAGES = {
             "me.weishu.kernelsu", "me.weishu.kernelsu.pr", "me.weishu.kernelsu.next",
-            "com.rifsxd.ksunext", "com.sukisu.ultra", "com.resukisu.resukisu",
+            "com.rifsxd.ksunext", "com.sukisu.ultra", "com.sukisu.nova",
+            "com.resukisu.resukisu",
             "org.bakasu.bakasu", "me.yuki.fina", "com.kowx712.supermanager"
     };
     private static final Object ROOT_LOCK = new Object();

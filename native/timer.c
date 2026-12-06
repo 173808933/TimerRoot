@@ -1533,7 +1533,7 @@ static void write_ksu_script(void)
      * path and a direct stat on it is allowed. */
     fputs("if [ ! -x \"$KSUD\" ]; then\n", f);
     fputs("  for p in me.weishu.kernelsu me.weishu.kernelsu.pr"
-          " com.rifsxd.ksunext com.sukisu.ultra com.resukisu.resukisu"
+          " com.rifsxd.ksunext com.sukisu.ultra com.sukisu.nova com.resukisu.resukisu"
           " com.kowx712.supermanager; do\n", f);
     fputs("    A=$(pm path \"$p\" 2>/dev/null | head -1 | cut -d: -f2)\n", f);
     fputs("    [ -n \"$A\" ] || continue\n", f);
@@ -1568,7 +1568,7 @@ static void write_ksu_script(void)
     /* .../<pkg>-<hash>==/lib/arm64/libksud.so: a package name cannot contain
      * a hyphen, so the last one starts the install-dir suffix.  The sidecar
      * wins when ksud was copied out of that directory. */
-    fputs("PKG=$(cat /data/local/tmp/ksud.pkg 2>/dev/null | head -1)\n", f);
+    fputs("PKG=$(cat /data/local/tmp/ksud.pkg 2>/dev/null | head -1 | cut -d'|' -f1)\n", f);
     fputs("[ -n \"$PKG\" ] || PKG=$(basename \"$(dirname \"$(dirname \"$KSUD\")\")\" |"
           " sed 's/-[^-]*==$//')\n", f);
     fputs("case \"$PKG\" in *.*) ;; *) PKG= ;; esac\n", f);

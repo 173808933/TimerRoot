@@ -25,7 +25,7 @@ import java.util.zip.ZipFile;
 public class UserService extends IUserService.Stub {
 
     /** 服务端版本标记：用来判断当前跑的 UserService 是不是新装的那份。 */
-    private static final String BUILD = "0.98";
+    private static final String BUILD = "0.99";
     private static final String PKG = "com.kpgc.timerroot";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
@@ -939,7 +939,8 @@ public class UserService extends IUserService.Stub {
     /** 已知的管理器包名，排在前面；其余带 libksud.so 的包只作后备。 */
     private static final String[] KSU_PACKAGES = {
             "me.weishu.kernelsu", "me.weishu.kernelsu.pr", "me.weishu.kernelsu.next",
-            "com.rifsxd.ksunext", "com.sukisu.ultra", "com.resukisu.resukisu",
+            "com.rifsxd.ksunext", "com.sukisu.ultra", "com.sukisu.nova",
+            "com.resukisu.resukisu",
             "org.bakasu.bakasu", "me.yuki.fina", "com.kowx712.supermanager"
     };
 
@@ -1014,23 +1015,8 @@ public class UserService extends IUserService.Stub {
          * "unrecognized subcommand 'late-load'"。
          * 把能力探测放进缓存命中条件，换管理器后自然失效重取。
          */
-        String probe;
-        try {
-            probe = shell(KSUD + " late-load --help 2>&1 | head -4").trim();
-        } catch (Throwable t) {
-            probe = "";
-        }
-        /*
-         * 真 ksud 的输出：
-         *   Load kernelsu.ko and execute late-load stage scripts
-         *   Usage: ksud late-load [OPTIONS]
-         * 旧 ksud：error: unrecognized subcommand 'late-load'
-         * 非 ksud 的 ELF（比如误把 sh 复制过来）：late-load: not found / inaccessible
-         * 所以不能只看 substring 命中，得同时要求它像一条真的子命令说明。
-         */
-        boolean canLateLoad = probe.contains("late-load")
-                && !probe.contains("unrecognized")
-                && (probe.contains("kernelsu.ko") || probe.contains("Usage: ksud"));
+        // 判据与 prepareKsudAuto 共用：能 late-load 才算可用。
+        boolean canLateLoad = probeKsudUsable();
         if (!canLateLoad) {
             android.util.Log.w("TimerRoot", "缓存 ksud 不支持 late-load，重新从管理器抽取");
             return "";
@@ -1086,10 +1072,24 @@ public class UserService extends IUserService.Stub {
         return apks;
     }
 
+    /**
+     * 自动挑一个能用的 ksud。
+     *
+     * 判断依据**不是包名**，而是能力：
+     *   1) 该包的 lib/<abi>/libksud.so 真的存在（所有 KSU 管理器变体都靠它提供 ksud，
+     *      KernelSU / Next / SukiSU Ultra / Nova / ReSukiSU / 以后新分叉都逃不掉这条）；
+     *   2) 抽出来之后跑一次 `ksud late-load --help`，确认它真能 late-load
+     *      —— 这一步能挡掉「碰巧带 libksud.so 的普通 app」和「过于老的管理器」。
+     *
+     * 排序只影响尝试顺序，不影响能否被选中：
+     *   用户手动指定的包 > APK 最近安装/更新的 > 其它。
+     * 所以新增管理器变体不需要改代码。
+     */
     private String prepareKsudAuto() {
         java.util.List<String[]> apks = listApks();
+        String override = ksuOverride();
 
-        // 1) lib 目录里就有 libksud.so
+        java.util.List<String[]> cands = new java.util.ArrayList<>();
         for (String[] a : apks) {
             File dir = new File(a[0]).getParentFile();
             if (dir == null) {
@@ -1098,33 +1098,84 @@ public class UserService extends IUserService.Stub {
             for (String abi : new String[]{"arm64", "arm"}) {
                 File c = new File(dir, "lib/" + abi + "/libksud.so");
                 if (c.isFile()) {
-                    return adoptKsud(c.getAbsolutePath(), a[1], "lib/" + abi);
+                    cands.add(new String[]{c.getAbsolutePath(), a[1], srcSig(a[0])});
+                    break;
                 }
             }
         }
+        cands.sort((x, y) -> {
+            int ox = override.equals(x[1]) ? 0 : 1;
+            int oy = override.equals(y[1]) ? 0 : 1;
+            if (ox != oy) {
+                return Integer.compare(ox, oy);
+            }
+            return Long.compare(stamp(y[2]), stamp(x[2]));
+        });
 
-        // 2) 从管理器的 APK 里抽（只打开名字像管理器的包，避免几百次解压）
+        for (String[] c : cands) {
+            adoptKsud(c[0], c[1], "lib");
+            if (probeKsudUsable()) {
+                return "ksud=" + KSUD + "（来源=" + c[0] + "，pkg=" + c[1]
+                        + "，ver=" + ksudVersion() + "）";
+            }
+            android.util.Log.w("TimerRoot", "候选 ksud 不可用：" + c[0] + " ver=" + ksudVersion());
+        }
+
+        // lib 目录里没有（extractNativeLibs=false 的包只在 APK 内）：只打开名字像管理器的
+        // 包，避免几百次解压；抽出来同样要过 late-load 探测。
+        java.util.List<String[]> apkCands = new java.util.ArrayList<>();
         for (String[] a : apks) {
             if (!looksLikeManager(a[1])) {
                 continue;
             }
+            apkCands.add(new String[]{a[0], a[1], srcSig(a[0])});
+        }
+        apkCands.sort((x, y) -> Long.compare(stamp(y[2]), stamp(x[2])));
+        for (String[] a : apkCands) {
             String r = extractKsud(a[0], a[1]);
-            if (r != null) {
+            if (r != null && probeKsudUsable()) {
                 return r;
             }
         }
 
-        // 3) 老设备兜底
+        // 老设备/异常布局兜底
         String found = shell("find /data/app -name libksud.so -path '*/lib/arm64/*'"
                 + " 2>/dev/null | head -1").trim();
         if (found.isEmpty()) {
             found = shell("find /data/app -name libksud.so 2>/dev/null | head -1").trim();
         }
         if (!found.isEmpty()) {
-            return adoptKsud(found, "", "find");
+            adoptKsud(found, "", "find");
+            if (probeKsudUsable()) {
+                return "ksud=" + KSUD + "（来源=" + found + "，ver=" + ksudVersion() + "）";
+            }
         }
-        return "ksud=none（pm 列出 " + apks.size() + " 个包，都没有 libksud.so；"
-                + "设备上没有装 KernelSU / Next / SukiSU 这类管理器）";
+        return "ksud=none（扫了 " + apks.size() + " 个包，没有能 late-load 的 libksud.so；"
+                + "设备上没有装能动态加载的管理器）";
+    }
+
+    /** sidecar 里的 "大小:修改时间" 取出 mtime，用于排序。 */
+    private static long stamp(String sig) {
+        int c = sig == null ? -1 : sig.indexOf(':');
+        if (c < 0) {
+            return 0;
+        }
+        try {
+            return Long.parseLong(sig.substring(c + 1));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /** 当前 KSUD 是否真能 late-load（能力探测，不认版本号也不认文件名）。 */
+    private boolean probeKsudUsable() {
+        try {
+            String p = shell(KSUD + " late-load --help 2>&1 | head -4").trim();
+            return p.contains("late-load") && !p.contains("unrecognized")
+                    && (p.contains("kernelsu.ko") || p.contains("Usage: ksud"));
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private static boolean looksLikeManager(String pkg) {
