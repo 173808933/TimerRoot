@@ -4037,7 +4037,13 @@ public class MainActivity extends Activity {
                     .setTitle("分享日志（" + (f.length() / 1024) + " KB）")
                     .setItems(new String[]{"微信", "QQ", "其它应用…"}, (d, which) -> {
                         Intent i = new Intent(Intent.ACTION_SEND);
-                        i.setType("text/plain");
+                        /*
+                         * 类型用通配而不是 text/plain：
+                         * 微信 / QQ 收到 text/plain + EXTRA_STREAM 时常直接回
+                         * "暂不支持该类型"，通配类型才会当普通文件收下。
+                         * 同时仍带 EXTRA_TEXT，个别客户端会退化成发文本。
+                         */
+                        i.setType(which == 2 ? "text/plain" : "*/*");
                         i.putExtra(Intent.EXTRA_STREAM, uri);
                         i.putExtra(Intent.EXTRA_TEXT, summary);
                         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
