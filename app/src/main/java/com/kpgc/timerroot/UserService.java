@@ -25,7 +25,7 @@ import java.util.zip.ZipFile;
 public class UserService extends IUserService.Stub {
 
     /** 服务端版本标记：用来判断当前跑的 UserService 是不是新装的那份。 */
-    private static final String BUILD = "0.97";
+    private static final String BUILD = "0.98";
     private static final String PKG = "com.kpgc.timerroot";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
@@ -995,9 +995,45 @@ public class UserService extends IUserService.Stub {
         if (!isElf(file)) {
             return "";
         }
-        String pkg = readFirstLine(new File(KSUD + ".pkg"));
+        String sidecar = readFirstLine(new File(KSUD + ".pkg"));
+        String pkg = sidecar;
+        int bar = sidecar.indexOf('|');
+        if (bar > 0) {
+            pkg = sidecar.substring(0, bar);
+        }
         if (!pkg.isEmpty()) {
             lastMgr = pkg;
+        }
+        /*
+         * 光"是 ELF"不够，还得真能 late-load。
+         *
+         * 实测（K12x 2026-12-06）：管理器 12-04 16:19 从 3.0.0-83 升到 3.3.1，
+         * 但 /data/local/tmp/ksud 一直是 16:19 那份旧的，缓存只看包名
+         * （ksud.pkg 里还是 me.weishu.kernelsu），于是天天复用一份没有
+         * late-load 的 ksud —— KSU 永远装不上，而日志里只看得到
+         * "unrecognized subcommand 'late-load'"。
+         * 把能力探测放进缓存命中条件，换管理器后自然失效重取。
+         */
+        String probe;
+        try {
+            probe = shell(KSUD + " late-load --help 2>&1 | head -4").trim();
+        } catch (Throwable t) {
+            probe = "";
+        }
+        /*
+         * 真 ksud 的输出：
+         *   Load kernelsu.ko and execute late-load stage scripts
+         *   Usage: ksud late-load [OPTIONS]
+         * 旧 ksud：error: unrecognized subcommand 'late-load'
+         * 非 ksud 的 ELF（比如误把 sh 复制过来）：late-load: not found / inaccessible
+         * 所以不能只看 substring 命中，得同时要求它像一条真的子命令说明。
+         */
+        boolean canLateLoad = probe.contains("late-load")
+                && !probe.contains("unrecognized")
+                && (probe.contains("kernelsu.ko") || probe.contains("Usage: ksud"));
+        if (!canLateLoad) {
+            android.util.Log.w("TimerRoot", "缓存 ksud 不支持 late-load，重新从管理器抽取");
+            return "";
         }
         return "ksud=" + KSUD + "（沿用现有文件"
                 + (pkg.isEmpty() ? "" : "，pkg=" + pkg) + "）";
@@ -1170,10 +1206,23 @@ public class UserService extends IUserService.Stub {
         return "已指定 " + pkg + "\n" + prepareKsud();
     }
 
-    /** 复用已有副本（必须是真 ELF），否则从 src 复制并写包名 sidecar。 */
+    /** 复用已有副本（必须是真 ELF、且来自同一份源文件），否则从 src 复制并写 sidecar。 */
     private String adoptKsud(String src, String pkg, String how) {
+        /*
+         * sidecar 现在是 "包名|源文件大小:修改时间"。
+         * 只比包名是不够的：管理器原地升级后包名不变，旧 ksud 会被一直沿用
+         * （K12x 就是这样卡住的）。加上源文件指纹，管理器一换就会重取。
+         */
+        String sig = srcSig(src);
         String sidecar = readFirstLine(new File(KSUD + ".pkg"));
-        boolean existing = isElf(new File(KSUD)) && pkg.equals(sidecar);
+        String cachedPkg = sidecar;
+        String cachedSig = "";
+        int bar = sidecar.indexOf('|');
+        if (bar > 0) {
+            cachedPkg = sidecar.substring(0, bar);
+            cachedSig = sidecar.substring(bar + 1);
+        }
+        boolean existing = isElf(new File(KSUD)) && pkg.equals(cachedPkg) && sig.equals(cachedSig);
         if (!pkg.isEmpty()) {
             lastMgr = pkg;
         }
@@ -1186,10 +1235,20 @@ public class UserService extends IUserService.Stub {
         if (!new File(KSUD).isFile()) {
             return "ksud=复制失败，来源 " + src;
         }
-        writePkg(pkg);
+        writePkgLine(pkg.isEmpty() ? "" : pkg + "|" + sig);
         return "ksud=" + KSUD + "（来源=" + src + "，方式=" + how
                 + (pkg.isEmpty() ? "" : "，pkg=" + pkg)
                 + "，ver=" + ksudVersion() + "）";
+    }
+
+    /** 源文件的 "大小:修改时间"，用来判断管理器是否换过。 */
+    private String srcSig(String path) {
+        try {
+            String s = shell("stat -c '%s:%Y' '" + path + "' 2>/dev/null").trim();
+            return s.isEmpty() ? "0:0" : s;
+        } catch (Throwable t) {
+            return "0:0";
+        }
     }
 
     /** ksud 的版本串里带 KMI，准备阶段就能看出和内核是否匹配。 */
@@ -1221,7 +1280,7 @@ public class UserService extends IUserService.Stub {
             if (!new File(KSUD).isFile()) {
                 return null;
             }
-            writePkg(pkg);
+            writePkgLine(pkg.isEmpty() ? "" : pkg + "|" + srcSig(apk));
             return "ksud=" + KSUD + "（从 APK 抽取：" + apk + "，pkg=" + pkg + "）";
         } catch (Throwable t) {
             return null;
@@ -1232,8 +1291,13 @@ public class UserService extends IUserService.Stub {
         if (pkg == null || pkg.isEmpty() || !pkg.contains(".")) {
             return;
         }
+        writePkgLine(pkg);
+    }
+
+    /** 原样写 sidecar（可带 "包名|指纹"），允许空串表示"来源未知但内容已就位"。 */
+    private void writePkgLine(String line) {
         try (FileOutputStream out = new FileOutputStream(KSUD + ".pkg")) {
-            out.write(pkg.getBytes("UTF-8"));
+            out.write((line == null ? "" : line).getBytes("UTF-8"));
         } catch (Throwable ignored) {
         }
     }
