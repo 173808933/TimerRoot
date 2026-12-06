@@ -71,6 +71,7 @@
     <string name="tab_log">日志</string>
 
     <!-- 日志操作 -->
+    <string name="log_share">分享</string>
     <string name="log_export">导出</string>
     <string name="log_copy">复制</string>
     <string name="log_clear">清空</string>

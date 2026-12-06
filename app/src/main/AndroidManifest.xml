@@ -36,6 +36,12 @@
         </receiver>
 
         <provider
+            android:name=".LogShareProvider"
+            android:authorities="com.kpgc.timerroot.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="com.kpgc.timerroot.shizuku"
             android:enabled="true"

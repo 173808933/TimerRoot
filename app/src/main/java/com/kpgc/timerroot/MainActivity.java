@@ -934,6 +934,8 @@ public class MainActivity extends Activity {
         title.setLineSpacing(0f, 1.3f);
         header.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(toolPill(R.string.log_share, v -> shareLog()));
+        header.addView(spacerX(8));
         header.addView(toolPill(R.string.log_export, v -> exportLog()));
         header.addView(spacerX(8));
         header.addView(toolPill(R.string.log_copy, v -> copyLog()));
@@ -3990,8 +3992,91 @@ public class MainActivity extends Activity {
         return current;
     }
 
-    private void exportLog() {
-        if (!adbMode() && service == null) {
+    /**
+     * 把当前日志打包成一个 txt，直接分享出去。
+     *
+     * 走自己的 ContentProvider（LogShareProvider）而不是 FileProvider：
+     * 本工程没有 androidx 依赖，为一个分享引 core 不划算。
+     *
+     * 目标应用给三个选项：微信 / QQ / 其它。前两个用 setPackage 直接落到对方，
+     * 少一步系统选择器；失败（没装）再提示。
+     */
+    private void shareLog() {
+        final String text = uiLogText();
+        if (text.trim().isEmpty()) {
+            toast("还没有日志可分享");
+            return;
+        }
+        try {
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss",
+                    java.util.Locale.US).format(new java.util.Date());
+            String name = "timerroot-log-" + stamp + ".txt";
+            File dir = LogShareProvider.sharesDir(this);
+            File f = new File(dir, name);
+
+            StringBuilder head = new StringBuilder();
+            head.append("# TimerRoot 日志\n")
+                    .append("型号：").append(android.os.Build.MODEL).append('\n')
+                    .append("设备：").append(android.os.Build.DEVICE).append('\n')
+                    .append("ROM ：").append(android.os.Build.DISPLAY).append('\n')
+                    .append("内核：").append(System.getProperty("os.version", "")).append('\n')
+                    .append("App ：").append(serviceBuild).append('\n')
+                    .append("时间：").append(new java.text.SimpleDateFormat(
+                            "yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                            .format(new java.util.Date())).append("\n\n");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                out.write(head.toString().getBytes("UTF-8"));
+                out.write(text.getBytes("UTF-8"));
+            }
+            pruneShares(dir, 8);
+
+            final android.net.Uri uri = LogShareProvider.uriFor(name);
+            final String summary = "TimerRoot 日志 · " + android.os.Build.MODEL
+                    + " · " + android.os.Build.DISPLAY;
+            new AlertDialog.Builder(this)
+                    .setTitle("分享日志（" + (f.length() / 1024) + " KB）")
+                    .setItems(new String[]{"微信", "QQ", "其它应用…"}, (d, which) -> {
+                        Intent i = new Intent(Intent.ACTION_SEND);
+                        i.setType("text/plain");
+                        i.putExtra(Intent.EXTRA_STREAM, uri);
+                        i.putExtra(Intent.EXTRA_TEXT, summary);
+                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        if (which == 0) {
+                            i.setPackage("com.tencent.mm");
+                        } else if (which == 1) {
+                            i.setPackage("com.tencent.mobileqq");
+                        }
+                        try {
+                            if (which == 2) {
+                                startActivity(Intent.createChooser(i, "分享日志"));
+                            } else {
+                                startActivity(i);
+                            }
+                            addLog("日志已生成：" + f.getAbsolutePath());
+                        } catch (Throwable t) {
+                            toast("打不开对应应用，可能没装：" + t);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        } catch (Throwable t) {
+            toast("分享失败：" + t);
+        }
+    }
+
+    /** 分享用的临时文件只留最近几份，避免 cache 越堆越大。 */
+    private void pruneShares(File dir, int keep) {
+        File[] fs = dir.listFiles((d, n) -> n.startsWith("timerroot-log-"));
+        if (fs == null || fs.length <= keep) {
+            return;
+        }
+        java.util.Arrays.sort(fs, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        for (int i = keep; i < fs.length; i++) {
+            fs[i].delete();
+        }
+    }
+
+    private void exportLog() {        if (!adbMode() && service == null) {
             toast("先连上 Shizuku 再说");
             return;
         }
