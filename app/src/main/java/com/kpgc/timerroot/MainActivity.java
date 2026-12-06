@@ -3563,6 +3563,16 @@ public class MainActivity extends Activity {
                 final boolean ok = loaded;
                 final boolean suOk = suOut.contains("u:r:ksu:s0");
                 final String reason = failure;
+                /*
+                 * 漏洞本身有没有成功，和 KSU 有没有装上，是两件事。
+                 *
+                 * K12x 实测（2026-12-06）：plant 全部命中、日志里明确打出
+                 * `[+] child report uid=0 euid=0 resuid=0/0/0`、rootd 在监听，
+                 * 但管理器提供的 ksud 没有 `late-load` 子命令，KSU 装不上。
+                 * 原来这种情况一律走"失败"分支，用户看到「root失败」，
+                 * 其实他手上已经有 root —— 只是没有 su。
+                 */
+                final boolean rootedAnyway = seen != null && seen.contains("uid=0(root)");
                 ui.post(() -> {
                     if (ok) {
                         // fake 那条跑通就说明 rootd 已经在监听，root 是确实拿到的
@@ -3577,6 +3587,22 @@ public class MainActivity extends Activity {
                             finishRootOperation(false);
                             toast("模块装上了，但 su 还没通过验证，看日志");
                         }
+                    } else if (rootedAnyway) {
+                        /* 拿到了 uid=0，只是 KSU 没起来：照实说明，别报"失败" */
+                        rootOpen = true;
+                        archiveConfQuietly();
+                        applyDetails();
+                        refreshDetails();
+                        finishRootOperation(false);
+                        statusTitle.setText("已 root，KSU 未加载");
+                        statusTitle.setTextColor(colorGreen);
+                        statusSubtitle.setText("漏洞已跑通（uid=0），但当前管理器的 ksud "
+                                + "不支持内存加载（late-load）。换 KernelSU Next / SukiSU 管理器"
+                                + "后重试；只想要 root shell 的话可以不用管它。");
+                        toast("已 root；KSU 未加载（管理器不支持 late-load）");
+                        rootProgressLog("已取得 uid=0，但 KSU 未加载：" + reason
+                                + "\n—— 管理器提供的 ksud 缺少 late-load 子命令，"
+                                + "换 KernelSU Next / SukiSU 后重试");
                     } else {
                         finishRootOperation(false);
                         statusTitle.setText(R.string.status_failed);
