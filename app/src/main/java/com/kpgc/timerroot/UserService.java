@@ -25,7 +25,7 @@ import java.util.zip.ZipFile;
 public class UserService extends IUserService.Stub {
 
     /** 服务端版本标记：用来判断当前跑的 UserService 是不是新装的那份。 */
-    private static final String BUILD = "1.01";
+    private static final String BUILD = "1.02";
     private static final String PKG = "com.kpgc.timerroot";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
@@ -1101,6 +1101,35 @@ public class UserService extends IUserService.Stub {
                     cands.add(new String[]{c.getAbsolutePath(), a[1], srcSig(a[0])});
                     break;
                 }
+            }
+        }
+        /*
+         * 名字不叫 libksud.so 的管理器：SukiSU Nova 把 ksud 混淆成了
+         * liblaapkjdiji.so（6.8MB，内含 late-load / kernelsu.ko / boot-patch），
+         * 光认文件名会一个都匹配不到。
+         *
+         * 这里按「内容」补一遍：单条 shell 里遍历所有包，取 >1MB 的 .so，
+         * grep 到 late-load 就认定是 ksud。整条命令在设备侧跑，扫一百多个包
+         * 也只占一次往返。
+         */
+        if (cands.isEmpty()) {
+            String listing = shell(
+                    "for l in $(pm list packages -f 2>/dev/null | sed 's/^package://'); do "
+                            + "apk=${l%%=*}; pkg=${l##*=}; d=${apk%/*}; "
+                            + "for f in \"$d\"/lib/arm64/*.so \"$d\"/lib/arm/*.so; do "
+                            + "[ -s \"$f\" ] || continue; "
+                            + "sz=$(stat -c %s \"$f\" 2>/dev/null); "
+                            + "[ \"${sz:-0}\" -gt 1000000 ] || continue; "
+                            + "grep -qa 'late-load' \"$f\" 2>/dev/null && { "
+                            + "echo \"$pkg|$f|$(stat -c '%s:%Y' \"$apk\" 2>/dev/null)\"; break 2; }; "
+                            + "done; done");
+            for (String line : listing.split("\n")) {
+                line = line.trim();
+                if (line.split("\\|").length < 3) {
+                    continue;
+                }
+                String[] parts = line.split("\\|", 3);
+                cands.add(new String[]{parts[1], parts[0], parts[2]});
             }
         }
         cands.sort((x, y) -> {

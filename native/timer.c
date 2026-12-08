@@ -1542,6 +1542,16 @@ static void write_ksu_script(void)
     fputs("      [ -x \"$D/lib/$abi/libksud.so\" ] && {"
           " KSUD=\"$D/lib/$abi/libksud.so\"; break 2; }\n", f);
     fputs("    done\n", f);
+    /*
+     * 文件名不叫 libksud.so 的管理器：SukiSU Nova 把它混淆成 liblaapkjdiji.so
+     * （6.8MB，内含 late-load / kernelsu.ko / boot-patch）。按内容再找一遍。
+     */
+    fputs("    for f in \"$D\"/lib/arm64/*.so \"$D\"/lib/arm/*.so; do\n", f);
+    fputs("      [ -s \"$f\" ] || continue\n", f);
+    fputs("      sz=$(stat -c %s \"$f\" 2>/dev/null)\n", f);
+    fputs("      [ \"${sz:-0}\" -gt 1000000 ] || continue\n", f);
+    fputs("      grep -qa late-load \"$f\" 2>/dev/null && { KSUD=\"$f\"; break 2; }\n", f);
+    fputs("    done\n", f);
     fputs("  done\n", f);
     fputs("fi\n", f);
     fputs("if [ ! -x \"$KSUD\" ]; then\n", f);

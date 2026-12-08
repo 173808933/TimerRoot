@@ -1109,6 +1109,17 @@ public final class AdbFlow {
                 + "[ -s \"$T.new\" ] && break; "
                 + "unzip -p \"$APK\" \"$m\" > \"$T.new\" 2>/dev/null; "
                 + "[ -s \"$T.new\" ] && break; done; fi; "
+                /*
+                 * 名字不叫 libksud.so 的管理器：SukiSU Nova 把 ksud 混淆成
+                 * liblaapkjdiji.so（6.8MB，内含 late-load / kernelsu.ko）。
+                 * 按内容再找一遍：>1MB 且 grep 到 late-load 的 .so 就是它。
+                 */
+                + "if [ ! -s \"$T.new\" ]; then "
+                + "for f in \"$D\"/lib/arm64/*.so \"$D\"/lib/arm/*.so; do "
+                + "[ -s \"$f\" ] || continue; "
+                + "sz=$(stat -c %s \"$f\" 2>/dev/null); [ \"${sz:-0}\" -gt 1000000 ] || continue; "
+                + "grep -qa 'late-load' \"$f\" 2>/dev/null && { cp -f \"$f\" \"$T.new\"; break; }; "
+                + "done; fi; "
                 + "if [ -s \"$T.new\" ]; then chmod 755 \"$T.new\" && mv -f \"$T.new\" \"$T\" "
                 + "&& printf '%s' \"$PKG\" > \"$T.pkg\" && echo KSUD_OK; "
                 + "else rm -f \"$T.new\"; echo KSUD_MISSING; fi";
