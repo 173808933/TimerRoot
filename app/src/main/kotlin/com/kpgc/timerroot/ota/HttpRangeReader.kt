@@ -21,6 +21,17 @@ class HttpRangeReader(
     private val userAgent: String = "Dalvik/2.1.0 (Linux; Android) TimerRoot"
 ) {
 
+    /**
+     * 最后一次非 2xx 的原因。
+     *
+     * 之前 read() 只返回 null，上层只能报"读不到文件尾部"，把 403/过期链接
+     * 说成"zip 不像 OTA"。真实原因（例如 OpenCDN 的 AccessDenied / 链接过期）
+     * 在响应体里，这里顺手记下来给上层拼进错误信息。
+     */
+    @Volatile
+    var lastError: String? = null
+        private set
+
     private fun open(urlStr: String, headers: Map<String, String>): HttpURLConnection {
         var currentUrl = urlStr
         var redirects = 0
@@ -60,6 +71,16 @@ class HttpRangeReader(
         return try {
             val conn = open(url, mapOf("Range" to "bytes=0-0"))
             try {
+                /*
+                 * 先看状态码：403/404 时服务器照样会回 Content-Length（错误页的
+                 * 长度，实测 150 字节），把它当成"文件长度"就会得到一堆莫名其妙的
+                 * 后续报错——之前日志里"远端文件 150 B"就是这么来的。
+                 */
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    lastError = describeError(conn, code, url)
+                    return null
+                }
                 val contentRange = conn.getHeaderField("Content-Range")
                 if (contentRange != null) {
                     val slash = contentRange.lastIndexOf('/')
@@ -81,6 +102,37 @@ class HttpRangeReader(
         }
     }
 
+
+    /** 把 HTTP 错误变成一句能直接给用户看的话。 */
+    private fun describeError(conn: HttpURLConnection, code: Int, url: String): String {
+        val body = runCatching {
+            conn.errorStream?.let { st ->
+                val buf = ByteArray(256)
+                val n = st.read(buf)
+                if (n > 0) String(buf, 0, n, Charsets.UTF_8).trim() else ""
+            }
+        }.getOrNull().orEmpty()
+        if (code == 403) {
+            val exp = Regex("[?&]Expires=(\\d+)").find(url)?.groupValues?.get(1)?.toLongOrNull()
+            val now = System.currentTimeMillis() / 1000
+            if (exp != null) {
+                val whenStr = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(java.util.Date(exp * 1000))
+                return if (now > exp) {
+                    "HTTP 403：OTA 链接已过期（Expires=$whenStr），请重新获取下载链接"
+                } else {
+                    "HTTP 403：链接被拒绝（Expires=$whenStr 仍在有效期内，可能是签名/权限问题）"
+                }
+            }
+            return "HTTP 403：链接被拒绝（签名失效或已过期，请重新获取）"
+        }
+        if (code == 404) {
+            return "HTTP 404：链接指向的文件不存在"
+        }
+        val head = body.replace(Regex("\\s+"), " ").take(120)
+        return "HTTP " + code + (if (head.isEmpty()) "" else "：" + head)
+    }
+
     /** 读 [start, start+size) 这一段；失败返回 null。 */
     fun read(url: String, start: Long, size: Int): ByteArray? {
         if (size == 0) {
@@ -95,9 +147,11 @@ class HttpRangeReader(
                 val code = conn.responseCode
                 if (code == 200 && start > 0) {
                     // 服务器忽略了 Range，从头开始发的 —— 不能当成分片
+                    lastError = "服务器不支持 Range（返回 200 整个文件）"
                     return null
                 }
                 if (code !in 200..299) {
+                    lastError = describeError(conn, code, url)
                     return null
                 }
                 val stream = conn.inputStream

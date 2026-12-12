@@ -40,7 +40,8 @@ object OtaBoot {
         return try {
             val reader = HttpRangeReader()
             val fileLength = reader.fileLength(url)
-                ?: return "ERR: 连不上目标地址，或服务器不支持 Range（拿不到文件长度）"
+                ?: return "ERR: " + (reader.lastError
+                    ?: "连不上目标地址，或服务器不支持 Range（拿不到文件长度）")
             if (fileLength <= 0) {
                 return "ERR: 远端文件长度为 0"
             }
@@ -166,14 +167,16 @@ object OtaBoot {
         // 2) 当成 zip，从尾部找中央目录
         val tailSize = min(fileLength, END_BYTES_SIZE.toLong()).toInt()
         val tail = reader.read(url, fileLength - tailSize, tailSize)
-            ?: throw IOException("读不到文件尾部（zip 中央目录）")
+            ?: throw IOException("读不到文件尾部（zip 中央目录）" +
+                (reader.lastError?.let { "— $it" } ?: ""))
 
         val cd = ZipFileUtils.locateCentralDirectory(tail, fileLength)
         if (cd.offset < 0 || cd.size <= 0 || cd.offset + cd.size > fileLength) {
             throw IOException("这个链接既不是 payload.bin，也不像 OTA zip")
         }
         val cdBytes = reader.read(url, cd.offset, cd.size.toInt())
-            ?: throw IOException("读不到 zip 中央目录")
+            ?: throw IOException("读不到 zip 中央目录" +
+                (reader.lastError?.let { "— $it" } ?: ""))
 
         val entry = ZipFileUtils.locateEntries(cdBytes, setOf(PayloadBinUtils.PAYLOAD_ENTRY))[
                 PayloadBinUtils.PAYLOAD_ENTRY
