@@ -1,4 +1,5 @@
-﻿# Builds and signs TimerRoot with only the Android SDK (no Gradle, no Maven).
+﻿# Builds/signs with the Android SDK and a cached or explicitly supplied Kotlin compiler.
+# The script does not invoke Gradle or download Maven artifacts.
 #
 #   git clone https://github.com/RikkaApps/Shizuku-API
 #   scripts/build.ps1 -Sdk "$env:LOCALAPPDATA\Android\Sdk" -ShizukuApi ..\Shizuku-API
@@ -8,17 +9,12 @@ param(
     [string]$Sdk = "$env:LOCALAPPDATA\Android\Sdk",
     [string]$ShizukuApi = "",
     [string]$Out = "",
-    [int]$VersionCode = 31,
-    [string]$VersionName = "0.31",
     # 留空 = 自动选本机 SDK 里最高的 build-tools / platform
     [string]$BuildTools = "",
     [string]$Platform = "",
-    # 设备端推导 boot.img 用的 Kotlin 编译器；留空 = 自动从 Gradle 缓存找。
-    # 找不到就跳过，APK 仍然能出，只是「推导配置」按钮会提示不可用。
+    # 设备端 OTA/boot.img 推导必需的 Kotlin 编译器；留空 = 自动从 Gradle 缓存找。
     [string]$KotlinCompiler = "",
-    [string]$KotlinHome = "",
-    # 不要设备端推导（APK 小 ~800 KB，但「推导配置」按钮会提示不可用）
-    [switch]$NoKotlin
+    [string]$KotlinHome = ""
 )
 
 # 5.1 的坑：native 程序（javac / kotlinc）把 warning 写到 stderr，PowerShell 会
@@ -26,6 +22,20 @@ param(
 # 关键步骤都有 $LASTEXITCODE 校验，所以这里降成 Continue，只靠退出码判成败。
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
+# 产品版本只从 version.properties 读取，脚本不接受版本覆盖参数。
+$versionFile = Join-Path $root 'version.properties'
+if (-not (Test-Path $versionFile)) { throw "Fixed version file not found: $versionFile" }
+$versionProperties = @{}
+foreach ($line in Get-Content $versionFile) {
+    if ($line -match '^\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$') {
+        $versionProperties[$matches[1]] = $matches[2]
+    }
+}
+$VersionName = $versionProperties['VERSION_NAME']
+if ($VersionName -ne '1.0.0' -or $versionProperties['VERSION_CODE'] -ne '100') {
+    throw 'TimerRoot product version is fixed at 1.0.0 (versionCode 100).'
+}
+$VersionCode = 100
 # app/libs 下的 jar：kotlinc / javac 编译期要用，d8 也要打进 dex
 $libJars = @(Get-ChildItem (Join-Path $root 'app/libs') -Filter '*.jar' -ErrorAction SilentlyContinue |
     ForEach-Object { $_.FullName })
@@ -88,6 +98,21 @@ $classes = Join-Path $work 'classes'
 $dex = Join-Path $work 'dex'
 New-Item -ItemType Directory -Force -Path $src, $gen, $classes, $dex | Out-Null
 
+# The standalone builder has no Gradle BuildConfig task; generate the same constants.
+$buildConfigDir = Join-Path $gen 'com/kpgc/timerroot'
+New-Item -ItemType Directory -Force -Path $buildConfigDir | Out-Null
+@"
+package com.kpgc.timerroot;
+public final class BuildConfig {
+    public static final boolean DEBUG = false;
+    public static final String APPLICATION_ID = "com.kpgc.timerroot";
+    public static final String BUILD_TYPE = "standalone";
+    public static final int VERSION_CODE = $VersionCode;
+    public static final String VERSION_NAME = "$VersionName";
+    private BuildConfig() {}
+}
+"@ | Set-Content (Join-Path $buildConfigDir 'BuildConfig.java') -Encoding ascii
+
 # Shizuku API + provider sources
 Copy-Item (Join-Path $ShizukuApi 'api/src/main/java/*') $src -Recurse -Force
 Copy-Item (Join-Path $ShizukuApi 'shared/src/main/java/*') $src -Recurse -Force
@@ -135,13 +160,13 @@ foreach ($dir in @((Join-Path $work 'aidl'), (Join-Path $root 'app/src/main/aidl
     }
 }
 
-# ---- Kotlin（设备端 boot.img 推导），可选 -------------------------------------
+# ---- Kotlin（设备端 OTA/boot.img 推导，完整 APK 必需） --------------------------
 $ktSrc = Join-Path $root 'app/src/main/kotlin'
 $kclasses = Join-Path $work 'kclasses'
 $kotlinStdlib = ""
-if ((Test-Path $ktSrc) -and $NoKotlin) {
-    Write-Host "skipping Kotlin (-NoKotlin): APK will have no on-device derivation"
-} elseif (Test-Path $ktSrc) {
+if (-not (Test-Path $ktSrc)) {
+    throw "Kotlin sources not found at $ktSrc; refusing to build an APK without OTA parsing."
+} else {
     $m2 = Join-Path $env:USERPROFILE '.gradle\caches\modules-2\files-2.1'
     # -Filter 只认 * 和 ?（不支持 [0-9]），所以先用 *.jar 取再按 -like 过滤
     function Pick-Jar([string]$dir, [string]$pattern) {
@@ -174,8 +199,7 @@ if ((Test-Path $ktSrc) -and $NoKotlin) {
     if ($kotlinStdlib -match '(sources|javadoc)') { $kotlinStdlib = "" }
 
     if (-not $kcJar -or -not $kotlinStdlib) {
-        Write-Warning "Kotlin compiler/stdlib not found - building WITHOUT on-device derivation."
-        Write-Warning "  pass -KotlinCompiler <jar> or -KotlinHome <kotlinc dir> to enable it."
+        throw "Kotlin compiler/stdlib not found; refusing to build an APK without OTA parsing. Pass -KotlinCompiler <compiler-embeddable.jar> or -KotlinHome <kotlinc dir>, or use .\gradlew.bat :app:assembleDebug."
     } else {
         $coroutines = Pick-Jar (Join-Path $m2 'org.jetbrains.kotlinx\kotlinx-coroutines-core-jvm') 'kotlinx-coroutines-core-jvm-*.jar'
         $trove = Pick-Jar (Join-Path $m2 'org.jetbrains.intellij.deps\trove4j') 'trove4j-*.jar'

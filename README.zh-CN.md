@@ -139,7 +139,7 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 ```
 
 输出判定（`USABLE` / `INCOMPLETE` / `PATCHED` / `FAIL`）和
-`<release>.timer.conf`，直接丢进 `app/src/main/assets/conf/` 就能用。
+`<release>.timer.conf`；在 App 中点「导入配置」选择该文件即可，不必重打 APK。
 
 字段来源见 `tools/derive/README.md`，换机型的完整流程见 `tools/derive/PORTING.md`。
 
@@ -158,20 +158,11 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 
 ---
 
-## 内置的 6 份 conf
+## 内核配置
 
-装好即用，按 `uname -r` **精确匹配**选一份；匹配不上就拒绝启动。
+APK 不再内置机型 `.conf`。准备时只接受与设备 `uname -r` 完全匹配的配置；没有匹配项会显示 `conf=none` 并停止准备，不会套用其他内核的参数。
 
-| release | 设备 | 状态 | md5 |
-|---|---|---|---|
-| `6.1.157-android14-11-o-ga43993466696` | realme Neo7 | 实机跑通 | `a56caf2536534002c0304074859aef30` |
-| `6.1.157-android14-11-o-g78ff3c4bea38` | OPPO Find X7 Ultra（ColorOS 17） | conf 已推导，未上机 | `7b1c035e93678f361bc65f5f083383a6` |
-| `6.1.141-android14-11-o-g7598c3221214` | realme GT6 | conf 已核对，未上机 | `5f2af76f2f7f4ea6a9c049856f0eaede` |
-| `6.1.141-android14-11-o-gffc54a6d2287` | OPPO K12s | 实机跑通（纯 OTA 推导） | `9899848234c8c0ff8e56ce4d036d3fb5` |
-| `6.1.141-android14-11-o-g6ed3e67335d5` | realme GT5 Pro | conf 已推导，未上机 | `5524be65f454a10c72ea8efe73ba12c2` |
-| `6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k` | OPPO Ace6 | conf 已推导，未上机 | `fa4feeec40599b61e439b0f93119a870` |
-
-没有你的机型？用第 3 条（设备端）或第 8 条（PC 端）自己生成一份。
+可在 App 中从 OTA/boot.img 推导并导入，或用 `tools/derive/cve98260_auto.py` 在 PC 生成 `<release>.timer.conf` 后，通过「导入配置」载入。配置无需打进 APK。
 
 ---
 
@@ -201,6 +192,7 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 
 | 版本 | versionCode | APK | 大小 | md5 |
 |---|---|---|---|---|
+| `1.0.0` | 100 | [`TimerRoot-1.0.0.apk`](https://github.com/173808933/TimerRoot/releases/download/v1.0.0/TimerRoot-1.0.0.apk) | 11,519,549 B | — |
 | `0.78-pairing` | 81 | `TimerRoot-0.78-pairing.apk` | 3,767,817 B | `55b59a9600273098ede1fd62f399df01` |
 | `0.73-pair` | 74 | `TimerRoot-0.73-pair.apk` | 3,681,519 B | `dc1640f040e646c8b3da6a195788b007` |
 | `0.72-tls` | 73 | `TimerRoot-0.72-tls.apk` | 3,681,519 B | `110b93e0acbcffe5bb63404ff6843601` |
@@ -216,10 +208,10 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 | 0.65 | 去掉机型专属命名，按角色命名 |
 | 0.66-vivo | vivo 自动识别 + 收尾 |
 | 0.67 | OTA 输入框不再回填旧链接 |
-| 0.68 | 内置 GT5 Pro conf |
+| 0.68 | 增加 GT5 Pro conf（历史版本，当前 APK 不内置） |
 | 0.69-adb | 内置 ADB 客户端 |
 | 0.70-paircode | 配对码移到通知栏 |
-| 0.71-ace6 | 内置 Ace6（6.6.118）的 conf；修 derive 在 6.6 上的误判 |
+| 0.71-ace6 | 增加 Ace6（6.6.118）conf（历史版本，当前 APK 不内置）；修 derive 在 6.6 上的误判 |
 | 0.72-tls | 自签证书改为纯 JDK 构造，去掉 bcpkix；配对前加三层自检 |
 | 0.73-pair | 配对不再写死 127.0.0.1，用 mDNS 报的地址；提前起 watcher |
 | 0.78-pairing | 配对打通：补 libspake2.so + targetSdk 29 绕过 hidden API |
@@ -233,8 +225,25 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 - 每次开机要重新打开无线调试（配对密钥会保留，一般直接连即可）。
 - 6.1.141 这条线上 **同版本号也必须单独一份 conf**：GT6 与 GT5 Pro 的 20 个字段
   里 19 个相同，但 `timer_site` 不同，混用会写错内存。
-- 只有四份 conf 经过静态核对，其中 Neo7 与 K12s 上过真机；GT6 与 GT5 Pro
-  尚未实机验证，第一次跑之前建议先确认手头能重启。
+- 历史上验证过的机型和配置记录不代表 APK 内含这些配置；每台设备仍需导入与当前 release 精确匹配的 conf。
+
+---
+
+## 赞赏支持
+
+App 内「支持 TimerRoot 后续开发」页面提供微信支付、支付宝和原作者赞赏码；也可以扫描下方二维码：
+
+### 微信支付
+
+![微信支付赞赏码](app/src/main/res/drawable-nodpi/sponsor_wechat.jpg)
+
+### 支付宝
+
+![支付宝赞赏码](app/src/main/res/drawable-nodpi/sponsor_alipay.jpg)
+
+### 原作者
+
+![原作者赞赏码](app/src/main/res/drawable-nodpi/sponsor_author.jpg)
 
 ---
 

@@ -20,8 +20,8 @@
 | `6.1.141-android14-11-o-gffc54a6d2287` | OPPO K12s | 实机跑通（OTA 链接推导 → 提权 → KSU） |
 | `6.1.141-android14-11-o-g6ed3e67335d5` | realme GT5 Pro | conf 已推导（与 GT6 那份 20 个字段里 19 个相同），待上机 |
 
-一个 APK 同时带四份 conf，安装时按 `uname -r` **精确匹配**选一份；匹配不上就
-拒绝启动（不会拿别的内核偏移去写内存）。加机型就是往 `assets/conf/` 里放一份新的。
+APK 不内置机型 conf。准备时从已导入配置或设备外部 `conf.d` 中按 `uname -r`
+**精确匹配**；匹配不上就停止准备。新增设备时生成 `.conf` 并在 App 中导入，无需改 APK。
 
 ## 验证记录（android14-6.1 / 6.1.157，SELinux Enforcing）
 
@@ -67,7 +67,7 @@ KSU_LOADED
 
 **Android 侧**
 
-- `assets/conf/*.conf`：按 `uname -r` 精确匹配，匹配不上直接拒绝启动（不拿别的机型偏移硬跑）。
+- 内核 `.conf` 由用户导入或从 OTA/boot.img 推导后导入，按 `uname -r` 精确匹配；APK 不含设备专用配置。
 - 界面/提示中文化；`服务版本` 标记 + `UserServiceArgs.version` 递增，
   避免 Shizuku 复用旧用户服务进程（否则"装了新包还在跑旧代码"）。
 - 「自检」查 CapEff / SELinux 域 / `/data` 访问；「root 命令」走 rootd；
@@ -79,8 +79,8 @@ KSU_LOADED
 
 ```bash
 git clone https://github.com/RikkaApps/Shizuku-API
-pwsh scripts/build.ps1 -Sdk "$env:LOCALAPPDATA\Android\Sdk" -ShizukuApi ..\Shizuku-API \
-     -VersionCode 57 -VersionName "0.56-multi"
+pwsh scripts/build.ps1 -Sdk "$env:LOCALAPPDATA\Android\Sdk" -ShizukuApi ..\Shizuku-API
+# 产品版本固定从根目录 version.properties 读取（1.0.0）
 # → build/TimerRoot.apk
 ```
 
@@ -100,10 +100,8 @@ NDK=/opt/android-ndk sh native/build.sh    # 覆盖 app/src/main/assets/timer
 ```
 
 设备端推导是 Kotlin（`app/src/main/kotlin/com/kpgc/timerroot/ota/`）。构建时
-`build.ps1` 会自动从 Gradle 缓存里找 `kotlin-compiler-embeddable`；找不到就打警告
-并跳过 —— APK 照样能出，只是「推导配置」会提示不可用（APK 也小 ~800 KB）。
-也可以显式指定：`-KotlinCompiler <jar>` / `-KotlinHome <kotlinc 目录>`；
-完全不想要它就用 `-NoKotlin`。
+`build.ps1` 会自动从 Gradle 缓存里找 `kotlin-compiler-embeddable`；找不到时构建会报错退出，
+避免产出缺少 OTA 推导功能的 APK。也可以显式指定：`-KotlinCompiler <jar>` / `-KotlinHome <kotlinc 目录>`。
 
 Kotlin 那个包只依赖 `java.*`，没有 Android API，所以能在桌面 JVM 上直接跑 ——
 改完推导逻辑先对拍、再上机：
@@ -116,7 +114,7 @@ sh tools/derive-test.sh boot.img > /tmp/derived.conf
 ## 使用
 
 1. Shizuku 用**无线调试**启动（uid 2000 / `u:r:shell:s0`；root 启动是 `ksu` 域，权限不同）；
-2. 打开 App → 确认日志出现「用户服务版本：0.55」；
+2. 打开 App → 确认日志出现「运行组件版本：1.0.0」；
 3. 点 **准备**（`已安装 316608 字节` + ksud 的 `ver=`）；
 4. 点 **加载 KernelSU**，一次即可。失败会 park，**不要 kill，重启**。
 
@@ -135,7 +133,7 @@ git checkout conf-driven && git merge main                                      
 
 `conf-driven` 上的提交按「原生 / Android / 构建 / 文档」分开，冲突面很小：
 上游改 `MainActivity` / `UserService` 时，冲突集中在这两个文件，
-`native/` 与 `assets/conf/` 不受影响。
+`native/` 不受影响；设备配置通过导入管理，不再放入 APK。
 
 ## 换到别的机型
 
@@ -143,10 +141,10 @@ git checkout conf-driven && git merge main                                      
 
 ```bash
 python cve98260_auto.py boot.img --out profiles/
-#  → profiles/<release>.timer.conf   ← 丢进 app/src/main/assets/conf/ 即可
+#  → profiles/<release>.timer.conf   ← 在 App 中选择「导入配置」
 ```
 
-一个 APK 可以同时带多份 conf（按 `uname -r` 选）。推导脚本与踩坑清单见
+同一 APK 可按需导入不同设备生成的 conf，使用时按 `uname -r` 精确匹配。推导脚本与踩坑清单见
 `cve98260-autoport/`（`PORTING.md`）。
 
 App 里有两条路，都不需要重新打包：
@@ -157,7 +155,7 @@ App 里有两条路，都不需要重新打包：
 - **「导入配置」**：选一份现成的 `.conf`（比如 PC 侧
   `python cve98260_auto.py boot.img --out profiles/` 生成的）。
 
-两者最终都写进 `/data/local/tmp/conf.d/`，下次「准备」优先于内置的 `assets/conf/`；
+两者最终都写进 `/data/local/tmp/conf.d/`，下次「准备」从已导入配置中选择；
 都会校验 `release` 是否等于本机 `uname -r`，并明确告诉你「与本机一致」还是
 「不匹配（本机是 …）」。设备端推导的结果与 PC 版逐项对拍过（多台真机各 20 个字段全同）。
 

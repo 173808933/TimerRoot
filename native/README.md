@@ -24,8 +24,8 @@ Windows（Git Bash）同样可用；`NDK` 下找不到 clang 时会自动试 `.c
 
 运行期读的 conf
 ---------------
-APK 侧按 `uname -r` 在 `assets/conf/` 里找 **release 完全匹配**的那份，
-写到 `/data/local/tmp/timer.conf` 再启动。字段与含义：
+APK 不再内置机型配置。App 从导入的 `.conf` 中按 `uname -r` 精确匹配，
+写到 `/data/local/tmp/timer.conf` 再启动；没有精确匹配项时停止准备。字段与含义：
 
 | 字段 | 含义 | 错了会怎样 |
 |---|---|---|

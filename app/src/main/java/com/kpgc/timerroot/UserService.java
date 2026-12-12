@@ -24,8 +24,8 @@ import java.util.zip.ZipFile;
  */
 public class UserService extends IUserService.Stub {
 
-    /** 服务端版本标记：用来判断当前跑的 UserService 是不是新装的那份。 */
-    private static final String BUILD = "0.93";
+    /** 产品版本标记：与 APK versionName 共用固定版本源。 */
+    private static final String BUILD = BuildConfig.VERSION_NAME;
     private static final String PKG = "com.kpgc.timerroot";
     private static final String BIN = "/data/local/tmp/timer";
     /** 默认 conf 路径；实际使用 confPath，写入失败时会换成备用名。 */
@@ -42,8 +42,10 @@ public class UserService extends IUserService.Stub {
     /** 导入的 conf 放这里：shell 可写，且重启后还在（不像 filesDir 只属于 app）。 */
     private static final String CONFDIR = "/data/local/tmp/conf.d";
     private static final String LOG = "/data/local/tmp/timer.log";
-    /** Copied from whichever installed manager ships lib/arm64/libksud.so. */
-    private static final String KSUD = "/data/local/tmp/ksud";
+    /** Exact nativeLibraryDir path selected from the installed manager; never cache a copied ksud. */
+    private static final String KSUD_PATH = "/data/local/tmp/ksud.path";
+    private static final String KSUD_LEGACY = "/data/local/tmp/ksud";
+    private static final String KSUD_PKG = "/data/local/tmp/ksud.pkg";
     /**
      * 手动指定的管理器包名；存在时优先于自动嗅探。
      * 自动嗅探已经能认任何带 libksud.so 的包，这里只是给"认错了"留一个出口：
@@ -105,61 +107,25 @@ public class UserService extends IUserService.Stub {
                         "-c", "chmod 755 " + tmp + " && mv -f " + tmp + " " + BIN});
                 move.waitFor();
 
-                /*
-                 * 选 conf 的优先级：
-                 *   1) 用户导入的 /data/local/tmp/conf.d/<release>.conf
-                 *   2) APK 内置的 assets/conf/
-                 * 两者都要求 release 与 uname -r 逐字相同 —— 拿别的内核偏移
-                 * 去写内存是 panic，不是"大概能用"。
-                 */
-                byte[] fallbackData = null;
-                String builtinSeen = null;
+                /* 只使用 release 与 uname -r 完全匹配的外部导入配置；APK 不打包机型配置。 */
+                byte[] confData = null;
                 String imported = pickExternalConf(release);
                 if (imported != null) {
                     try (FileInputStream in = new FileInputStream(imported)) {
-                        fallbackData = readBytes(in);
+                        confData = readBytes(in);
                     }
-                    if (fallbackData != null && fallbackData.length > 0) {
+                    if (confData != null && confData.length > 0) {
                         confPicked = imported;
-                    }
-                }
-                java.util.Enumeration<? extends ZipEntry> en = zf.entries();
-                while (confPicked == null && en.hasMoreElements()) {
-                    ZipEntry e = en.nextElement();
-                    // aapt2 on Windows may store nested asset paths with a
-                    // backslash; normalize before matching.
-                    String name = e.getName().replace('\\', '/');
-                    if (!name.startsWith("assets/conf/") || !name.endsWith(".conf")) {
-                        continue;
-                    }
-                    byte[] data;
-                    try (InputStream in = zf.getInputStream(e)) {
-                        data = readBytes(in);
-                    }
-                    // 记住第一份，只用于出错时报告"内置里有哪几份"
-                    if (builtinSeen == null) {
-                        builtinSeen = name;
-                    }
-                    String text = new String(data, "UTF-8");
-                    Matcher m = Pattern.compile("(?m)^\\s*release\\s*=\\s*\"([^\"]+)\"")
-                            .matcher(text);
-                    if (m.find() && m.group(1).equals(release)) {
-                        confPicked = name;
-                        fallbackData = data;
-                        break;
                     }
                 }
                 if (confPicked == null) {
                     /*
-                     * No conf matches this release.  Writing the fallback would
-                     * run the exploit with another kernel's offsets, which is
-                     * how a run turns into a panic instead of a clean failure.
+                     * 不从 APK 或其他 release 猜配置；缺配置时停止准备，避免偏移错配。
                      */
                     return "conf=none（没有与 release=" + release
-                            + " 匹配的配置；内置 " + (builtinSeen == null ? "无" : builtinSeen)
-                            + "，可用「导入配置」补一份）";
+                            + " 匹配的配置；请导入匹配配置，或从 OTA/boot.img 推导后导入）";
                 }
-                confPath = writeConf(fallbackData);
+                confPath = writeConf(confData);
             }
             String carried = backupPreviousLog();
             return "已安装 " + new File(BIN).length() + " 字节，release=" + release
@@ -751,19 +717,19 @@ public class UserService extends IUserService.Stub {
     }
 
     /**
-     * 找 root 管理器：按内容找 libksud.so，不看包名。
+     * 找 KernelSU 系 Root 管理器：按本机 ABI 的 nativeLibraryDir 内容识别，不依赖包名。
      *
      * /data/app 从 Android 11 起对 shell 是 0771（只有 x、没有 r），find 第一步
      * opendir 就 EACCES；但通过 pm 走 binder 列包、拿到完整 apk 路径之后直接
      * stat 是允许的。所以顺序是：
-     *   1. pm list packages -f，逐个看 <apk 同目录>/lib/<abi>/libksud.so
-     *   2. 没解压出来（extractNativeLibs=false）就从管理器 APK 里抽
-     *   3. 老设备上 find /data/app 兜底
+     *   1. pm 枚举 base/split APK，对应的 nativeLibraryDir 查找原始 ELF
+     *   2. 精确找 libksud.so；Nova 随机改名时取同 ABI 最大的 >=1 MiB ELF .so
+     *   3. late-load 直接执行原安装路径，不生成 /data/local/tmp 的二进制副本
      */
-    /** 已知的管理器包名，排在前面；其余带 libksud.so 的包只作后备。 */
+    /** 已知 KernelSU 系包仅用于候选排序；识别本身不依赖包名。 */
     private static final String[] KSU_PACKAGES = {
             "me.weishu.kernelsu", "me.weishu.kernelsu.pr", "me.weishu.kernelsu.next",
-            "com.rifsxd.ksunext", "com.sukisu.ultra", "com.resukisu.resukisu",
+            "com.rifsxd.ksunext", "com.sukisu.nova", "com.sukisu.ultra", "com.resukisu.resukisu",
             "org.bakasu.bakasu", "me.yuki.fina", "com.kowx712.supermanager"
     };
 
@@ -780,11 +746,11 @@ public class UserService extends IUserService.Stub {
         String want = ksuOverride();
 
         if (!want.isEmpty()) {
-            String forced = adoptFromApks(listApks(), want);
+            String forced = adoptFromApks(packageApks(want), want);
             if (forced != null) {
                 return forced + "（手动指定 " + want + "）";
             }
-            return "指定的 " + want + " 上没有 libksud.so，已回落自动\n"
+        return "指定的 " + want + " 上没有可执行 ksud 原始库路径，已回落自动\n"
                     + prepareKsudAuto();
         }
 
@@ -795,35 +761,48 @@ public class UserService extends IUserService.Stub {
         return prepareKsudAuto();
     }
 
-    /**
-     * 安装阶段只复用现成 ksud；默认情况下让 timer 的 late-load 在内核执行阶段
-     * 自己按已知管理器列表识别，避免把 pm 全量扫描和 APK 解压放在提权前。
-     */
+    /** 安装阶段准备 ksud，覆盖包名未知的分支及 ABI split APK。 */
     private String prepareKsudForInstall() {
         String want = ksuOverride();
         if (!want.isEmpty()) {
-            String forced = adoptFromApks(listApks(), want);
-            if (forced != null) {
+            String forced = adoptFromApks(packageApks(want), want);
+            if (forced != null && forced.startsWith("ksud=")) {
                 return forced + "（手动指定 " + want + "）";
             }
-            return "指定管理器暂不可用，内置 late-load 将继续识别：" + want;
+            return "ksud=指定管理器原始路径暂不可用（" + want
+                    + "），Root 阶段会继续按安装包重新识别";
         }
-        /* native 阶段会优先复用 /data/local/tmp/ksud；这里不再启动额外
-         * shell 检查，避免准备阶段被无意义的状态读取拖慢。 */
-        return "ksud=延后识别（由内置 late-load 在内核执行阶段处理）";
+        String cached = cachedKsud();
+        if (!cached.isEmpty()) {
+            return cached;
+        }
+        // 不在详情刷新时全包扫描；native late-load 在用户启动 Root 后再做一次扫描。
+        return "ksud=自动识别延后到 Root late-load（所有安装包动态扫描）";
     }
 
-    /** 自动流程优先复用已复制的有效 ksud，避免每次提权都重新扫包/解压。 */
+    /** 复用路径前核对原安装目录仍属于当前安装包，管理器更新后重新定位。 */
     private String cachedKsud() {
-        File file = new File(KSUD);
-        if (!isElf(file)) {
+        String path = readFirstLine(new File(KSUD_PATH));
+        if (path.isEmpty() || !isElf(new File(path)) || !new File(path).canExecute()) {
             return "";
         }
-        String pkg = readFirstLine(new File(KSUD + ".pkg"));
+        String pkg = readFirstLine(new File(KSUD_PKG));
+        boolean current = false;
+        if (!pkg.isEmpty()) {
+            for (String[] apk : packageApks(pkg)) {
+                if (path.equals(apk[2])) {
+                    current = true;
+                    break;
+                }
+            }
+        }
+        if (!current) {
+            return "";
+        }
         if (!pkg.isEmpty()) {
             lastMgr = pkg;
         }
-        return "ksud=" + KSUD + "（沿用现有文件"
+        return "ksud=" + path + "（沿用当前管理器安装路径"
                 + (pkg.isEmpty() ? "" : "，pkg=" + pkg) + "）";
     }
 
@@ -852,7 +831,10 @@ public class UserService extends IUserService.Stub {
         }
     }
 
-    /** pm 列包并排序；prepareKsud 和管理器列表共用。 */
+    /**
+     * 一次 pm list packages -f 获取安装路径，再检查对应 nativeLibraryDir。
+     * 不逐包启动 pm path，也不解压 APK，避免扫描变慢或生成落后的 ksud 副本。
+     */
     private java.util.List<String[]> listApks() {
         java.util.ArrayList<String[]> apks = new java.util.ArrayList<>();
         String listing = shell("pm list packages -f 2>/dev/null");
@@ -861,88 +843,143 @@ public class UserService extends IUserService.Stub {
             if (!line.startsWith("package:")) {
                 continue;
             }
-            String body = line.substring(8);
-            int eq = body.lastIndexOf('=');
-            if (eq <= 0) {
+            String body = line.substring("package:".length());
+            int equals = body.lastIndexOf('=');
+            if (equals <= 0) {
                 continue;
             }
-            apks.add(new String[]{body.substring(0, eq), body.substring(eq + 1)});
+            String apk = body.substring(0, equals);
+            String pkg = body.substring(equals + 1);
+            if (!apk.endsWith(".apk") || !pkg.matches("[A-Za-z0-9._]+")) {
+                continue;
+            }
+            String source = ksudSource(apk);
+            if (!source.isEmpty()) {
+                apks.add(new String[]{apk, pkg, source});
+            }
         }
         // pm 是按下标顺序输出的，com.* 会排在 me.* 前面；不排序就会选中
         // 某个碰巧带 libksud.so 的普通 app（实测选到了 com.sevenk.core）。
-        apks.sort((a, b) -> Integer.compare(ksuRank(a[1]), ksuRank(b[1])));
+        apks.sort((a, b) -> {
+            boolean aExact = new File(a[2]).getName().equals("libksud.so");
+            boolean bExact = new File(b[2]).getName().equals("libksud.so");
+            int exact = Boolean.compare(!aExact, !bExact);
+            return exact != 0 ? exact : Integer.compare(ksuRank(a[1]), ksuRank(b[1]));
+        });
         return apks;
+    }
+
+    /** 直接读取指定管理器的 base/split APK，避免全包候选扫描漏掉新分支。 */
+    private java.util.List<String[]> packageApks(String pkg) {
+        java.util.ArrayList<String[]> apks = new java.util.ArrayList<>();
+        if (pkg == null || !pkg.matches("[A-Za-z0-9._]+")) {
+            return apks;
+        }
+        String paths = shell("pm path '" + pkg + "' 2>/dev/null");
+        for (String line : paths.split("\\n")) {
+            line = line.trim();
+            if (!line.startsWith("package:")) {
+                continue;
+            }
+            String apk = line.substring("package:".length()).trim();
+            if (!apk.isEmpty()) {
+                apks.add(new String[]{apk, pkg, ksudSource(apk)});
+            }
+        }
+        return apks;
+    }
+
+    /** Returns the real installed native-library path; APK-contained entries are not executable paths. */
+    private String ksudSource(String apk) {
+        File apkFile = new File(apk);
+        File appDir = apkFile.getParentFile();
+        File library = findKsudLibrary(appDir);
+        return library == null ? "" : library.getAbsolutePath();
+    }
+
+    /** Exact name first; Nova-style randomized ksud names fall back to the largest ELF .so >= 1 MiB. */
+    private File findKsudLibrary(File appDir) {
+        if (appDir == null) {
+            return null;
+        }
+        String[] abis = ksudAbis();
+        for (String abi : abis) {
+            File exact = new File(appDir, "lib/" + abi + "/libksud.so");
+            if (isElf(exact) && exact.canExecute()) {
+                return exact;
+            }
+        }
+        File largest = null;
+        for (String abi : abis) {
+            File libDir = new File(appDir, "lib/" + abi);
+            File[] candidates = libDir.listFiles((dir, name) -> name.endsWith(".so"));
+            if (candidates == null) {
+                continue;
+            }
+            for (File candidate : candidates) {
+                if (candidate.length() >= 1024L * 1024L && isElf(candidate)
+                        && candidate.canExecute()
+                        && (largest == null || candidate.length() > largest.length())) {
+                    largest = candidate;
+                }
+            }
+        }
+        return largest;
+    }
+
+    /** Device ABI order first; APKs that only contain another architecture are skipped. */
+    private String[] ksudAbis() {
+        java.util.LinkedHashSet<String> result = new java.util.LinkedHashSet<>();
+        String[] supported = android.os.Build.SUPPORTED_ABIS;
+        if (supported != null) {
+            for (String abi : supported) {
+                if (abi != null && !abi.isEmpty()) {
+                    result.add(abi);
+                    if ("arm64-v8a".equals(abi)) result.add("arm64");
+                    if ("armeabi-v7a".equals(abi)) result.add("arm");
+                }
+            }
+        }
+        if (result.isEmpty()) {
+            result.add("arm64-v8a");
+            result.add("arm64");
+        }
+        return result.toArray(new String[0]);
     }
 
     private String prepareKsudAuto() {
         java.util.List<String[]> apks = listApks();
 
-        // 1) lib 目录里就有 libksud.so
         for (String[] a : apks) {
-            File dir = new File(a[0]).getParentFile();
-            if (dir == null) {
-                continue;
-            }
-            for (String abi : new String[]{"arm64", "arm"}) {
-                File c = new File(dir, "lib/" + abi + "/libksud.so");
-                if (c.isFile()) {
-                    return adoptKsud(c.getAbsolutePath(), a[1], "lib/" + abi);
+            if (a.length > 2 && !a[2].isEmpty()) {
+                String selected = adoptKsud(a[2], a[1], a[2].endsWith("libksud.so")
+                        ? "libksud.so" : "Nova/randomized .so heuristic");
+                if (selected.startsWith("ksud=")) {
+                    return selected;
                 }
             }
         }
-
-        // 2) 从管理器的 APK 里抽（只打开名字像管理器的包，避免几百次解压）
-        for (String[] a : apks) {
-            if (!looksLikeManager(a[1])) {
-                continue;
-            }
-            String r = extractKsud(a[0], a[1]);
-            if (r != null) {
-                return r;
-            }
-        }
-
-        // 3) 老设备兜底
-        String found = shell("find /data/app -name libksud.so -path '*/lib/arm64/*'"
-                + " 2>/dev/null | head -1").trim();
-        if (found.isEmpty()) {
-            found = shell("find /data/app -name libksud.so 2>/dev/null | head -1").trim();
-        }
-        if (!found.isEmpty()) {
-            return adoptKsud(found, "", "find");
-        }
-        return "ksud=none（pm 列出 " + apks.size() + " 个包，都没有 libksud.so；"
-                + "设备上没有装 KernelSU / Next / SukiSU 这类管理器）";
+        return "ksud=none（所有已安装管理器的 nativeLibraryDir 中均未发现 libksud.so 或 ≥1 MiB ELF .so）";
     }
 
-    private static boolean looksLikeManager(String pkg) {
-        String p = pkg.toLowerCase();
-        /* 只做"要不要打开 APK 抽一下"的粗筛，命中率不重要；
-         * 真正的判据始终是包里有没有 libksud.so。 */
-        return p.contains("ksu") || p.contains("sukisu") || p.contains("kernelsu")
-                || p.contains("supermanager") || p.contains("bakasu")
-                || p.contains("yuki.fina");
-    }
-
-    /** 手动指定：从指定包取 libksud.so，取不到返回 null（调用方回落自动）。 */
+    /** 手动指定：在指定包当前 nativeLibraryDir 中定位精确名或 Nova 随机名候选。 */
     private String adoptFromApks(java.util.List<String[]> apks, String pkg) {
+        String source = null;
         for (String[] a : apks) {
             if (!pkg.equals(a[1])) {
                 continue;
             }
-            File dir = new File(a[0]).getParentFile();
-            if (dir != null) {
-                for (String abi : new String[]{"arm64", "arm"}) {
-                    File c = new File(dir, "lib/" + abi + "/libksud.so");
-                    if (c.isFile()) {
-                        return adoptKsud(c.getAbsolutePath(), pkg, "lib/" + abi);
-                    }
+            String path = a.length > 2 && !a[2].isEmpty() ? a[2] : ksudSource(a[0]);
+            if (!path.isEmpty()) {
+                String selected = adoptKsud(path, pkg, path.endsWith("libksud.so")
+                        ? "libksud.so" : "Nova/randomized .so heuristic");
+                if (selected.startsWith("ksud=")) {
+                    return selected;
                 }
             }
-            // extractNativeLibs=false：libksud.so 只在 APK 里
-            return extractKsud(a[0], pkg);
+            source = a[0];
         }
-        return null;
+        return source == null ? null : "指定管理器 APK/split 的 nativeLibraryDir 中没有可执行 ksud 候选（已检查精确名和 ≥1 MiB ELF .so）";
     }
 
     private String ksuOverride() {
@@ -952,29 +989,17 @@ public class UserService extends IUserService.Stub {
 
     /**
      * 列出可用的管理器，供界面手选。
-     * 每行 "包名<TAB>apk 路径<TAB>来源"，只列真正带 libksud.so 的包，
-     * 外加名字像管理器的包（它们的 libksud.so 可能在 APK 里，要抽才知道）。
+     * 每行 "包名<TAB>apk 路径<TAB>nativeLibraryDir 库路径"；包含随机命名的大 ELF 候选。
      */
     @Override
     public String ksuManagers() {
         StringBuilder sb = new StringBuilder();
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
         for (String[] a : listApks()) {
-            String how = "";
-            File dir = new File(a[0]).getParentFile();
-            if (dir != null) {
-                for (String abi : new String[]{"arm64", "arm"}) {
-                    if (new File(dir, "lib/" + abi + "/libksud.so").isFile()) {
-                        how = "lib/" + abi;
-                        break;
-                    }
-                }
+            if (!seen.add(a[1])) {
+                continue;
             }
-            if (how.isEmpty()) {
-                if (!looksLikeManager(a[1])) {
-                    continue;
-                }
-                how = "apk";
-            }
+            String how = a.length > 2 ? a[2] : "nativeLibraryDir";
             sb.append(a[1]).append('\t').append(a[0]).append('\t').append(how).append('\n');
         }
         return sb.toString();
@@ -984,82 +1009,46 @@ public class UserService extends IUserService.Stub {
     @Override
     public String setKsuManager(String pkg) {
         if (pkg == null || pkg.isEmpty() || "auto".equals(pkg)) {
-            shell("rm -f " + KSU_OVERRIDE);
-            return "已恢复自动识别\n" + prepareKsud();
+            shell("rm -f " + KSU_OVERRIDE + " " + KSUD_PATH + " " + KSUD_PKG
+                    + " " + KSUD_LEGACY + " " + KSUD_LEGACY + ".new");
+            return "已恢复自动识别（下次 Root 操作时扫描）";
         }
         if (!pkg.matches("[A-Za-z0-9._]+")) {
             return "包名不合法：" + pkg;
         }
-        shell("printf '%s' '" + pkg + "' > " + KSU_OVERRIDE);
-        return "已指定 " + pkg + "\n" + prepareKsud();
+        String selected = adoptFromApks(packageApks(pkg), pkg);
+        if (selected == null || selected.startsWith("指定管理器 APK/split 的 nativeLibraryDir")
+                || selected.startsWith("ksud 原始安装路径不可执行")) {
+            return "指定的 " + pkg + " 中没有可执行 ksud 原始库路径"
+                    + (selected == null ? "（未在已安装包中发现）" : "：" + selected);
+        }
+        String saved = shell("printf '%s' '" + pkg + "' > " + KSU_OVERRIDE
+                + " && echo OVERRIDE_OK");
+        if (!saved.contains("OVERRIDE_OK")) {
+            return "ksud 原始路径已记录，但管理器选择保存失败：" + saved;
+        }
+        return "已指定 " + pkg + "\n" + selected;
     }
 
-    /** 复用已有副本（必须是真 ELF），否则从 src 复制并写包名 sidecar。 */
+    /** 记录管理器原始库路径；不复制到 /data/local/tmp，避免管理器更新后继续执行陈旧副本。 */
     private String adoptKsud(String src, String pkg, String how) {
-        String sidecar = readFirstLine(new File(KSUD + ".pkg"));
-        boolean existing = isElf(new File(KSUD)) && pkg.equals(sidecar);
+        File source = new File(src);
+        if (!isElf(source)) {
+            return "ksud 候选不是 ELF：" + src;
+        }
         if (!pkg.isEmpty()) {
             lastMgr = pkg;
         }
-        if (existing) {
-            return "ksud=" + KSUD + "（沿用现有文件，来源=" + src
-                    + "，方式=" + how + "，ver=" + ksudVersion() + "）";
+        String command = "printf '%s\\n' '" + src + "' > " + KSUD_PATH
+                + " && printf '%s\\n' '" + pkg + "' > " + KSUD_PKG
+                + " && rm -f " + KSUD_LEGACY + " " + KSUD_LEGACY + ".new"
+                + " && [ -x '" + src + "' ] && echo KSUD_PATH_OK";
+        String saved = shell(command);
+        if (!saved.contains("KSUD_PATH_OK")) {
+            return "ksud 原始安装路径不可执行或记录失败：" + src + "；" + saved.trim();
         }
-        shell("cp '" + src + "' " + KSUD + ".new 2>&1; chmod 755 " + KSUD
-                + ".new 2>/dev/null; mv -f " + KSUD + ".new " + KSUD);
-        if (!new File(KSUD).isFile()) {
-            return "ksud=复制失败，来源 " + src;
-        }
-        writePkg(pkg);
-        return "ksud=" + KSUD + "（来源=" + src + "，方式=" + how
-                + (pkg.isEmpty() ? "" : "，pkg=" + pkg)
-                + "，ver=" + ksudVersion() + "）";
-    }
-
-    /** ksud 的版本串里带 KMI，准备阶段就能看出和内核是否匹配。 */
-    private String ksudVersion() {
-        String v = shell(KSUD + " --version 2>&1 | head -1").trim();
-        return v.isEmpty() ? "unknown" : v;
-    }
-
-    /** libksud.so 打包在 APK 里时直接抽出来。 */
-    private String extractKsud(String apk, String pkg) {
-        try (ZipFile zf = new ZipFile(apk)) {
-            ZipEntry e = zf.getEntry("lib/arm64/libksud.so");
-            if (e == null) {
-                e = zf.getEntry("lib/arm/libksud.so");
-            }
-            if (e == null) {
-                return null;
-            }
-            String tmp = KSUD + ".new";
-            try (InputStream in = zf.getInputStream(e);
-                 FileOutputStream out = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                }
-            }
-            shell("chmod 755 " + tmp + " 2>/dev/null; mv -f " + tmp + " " + KSUD);
-            if (!new File(KSUD).isFile()) {
-                return null;
-            }
-            writePkg(pkg);
-            return "ksud=" + KSUD + "（从 APK 抽取：" + apk + "，pkg=" + pkg + "）";
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    private void writePkg(String pkg) {
-        if (pkg == null || pkg.isEmpty() || !pkg.contains(".")) {
-            return;
-        }
-        try (FileOutputStream out = new FileOutputStream(KSUD + ".pkg")) {
-            out.write(pkg.getBytes("UTF-8"));
-        } catch (Throwable ignored) {
-        }
+        return "ksud=" + src + "（直用管理器原始路径，方式=" + how
+                + (pkg.isEmpty() ? "" : "，pkg=" + pkg) + "）";
     }
 
     /** Shell output without the "unknown" placeholder execOut uses. */

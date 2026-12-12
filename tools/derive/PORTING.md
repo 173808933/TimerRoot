@@ -80,16 +80,15 @@ python cve98260_auto.py boot.img --out profiles/
 #    → profiles/<release>.conf        给 GhostKey 用
 #    → profiles/<release>.timer.conf  给 TimerRoot 用（本文说的这套）
 
-# 2) 塞进 APK：assets/conf/ 下，二进制不用换
-cp profiles/<release>.timer.conf <timerroot>/app/src/main/assets/conf/
+# 2) 在 TimerRoot 中通过「导入配置」选择 profiles/<release>.timer.conf
+#    也可推送到设备 /data/local/tmp/conf.d/；无需把设备配置塞进 APK
 
 # 3) 构建（同一把签名密钥，能覆盖安装）
-pwsh scripts/build.ps1 -Sdk <android-sdk> -ShizukuApi <Shizuku-API> -VersionCode N -VersionName "N-<机型>"
+pwsh scripts/build.ps1 -Sdk <android-sdk> -ShizukuApi <Shizuku-API>
 ```
 
-APK 里的 `assets/timer` 是**通用**的 —— 它按 `uname -r` 在 assets/conf 里找
-release 完全匹配的那份。所以做"多机型合一"的包时，只要往 assets/conf 里堆 conf，
-一个 APK 可以同时带十几台机型（GhostKey 就是这么干的，17 份 profile）。
+APK 里的 `assets/timer` 是**通用**的。配置通过 App 导入或设备外部 `conf.d`
+提供，运行时只接受与 `uname -r` 完全匹配的 release；配置无需重新打包进 APK。
 
 
 五、上机判定阶梯（每一步的失败都能定位到具体字段）

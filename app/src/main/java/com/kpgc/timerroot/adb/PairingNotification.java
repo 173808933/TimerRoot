@@ -81,23 +81,32 @@ public final class PairingNotification {
     }
 
     public static void result(Context ctx, boolean connected, boolean paired, String text) {
-        // 一旦配对成功，输入框就已过期；即使 TLS shell 还在建立，也不要留下旧的 RemoteInput。
-        if (connected || paired) {
-            cancel(ctx);
-            return;
-        }
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);
         if (nm == null) {
             return;
         }
+        // 关闭旧 RemoteInput 后保留最终结果通知，让用户能看到配对/连接状态。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && nm.getNotificationChannel(CHANNEL) == null) {
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "无线调试配对",
+                    NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("无线调试配对结果");
+            nm.createNotificationChannel(ch);
+        }
+        String title = connected ? "配对成功 · ADB 已连接"
+                : (paired ? "配对成功 · ADB 连接失败" : "配对失败");
+        String message = connected
+                ? "无线调试配对成功，ADB shell 已连接。"
+                : (paired ? "配对码验证成功，但 ADB shell 尚未连接。\n" + text : text);
         Notification.Builder builder = new Notification.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
-                .setContentTitle(connected ? "ADB 已连接"
-                        : (paired ? "已配对，连接失败" : "配对失败"))
-                .setContentText(text)
-                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(new Notification.BigTextStyle().bigText(message))
+                .setOnlyAlertOnce(true)
+                .setOngoing(false)
                 .setAutoCancel(true);
-        if (!paired) {
+        if (!paired && !connected) {
             builder.addAction(inputAction(ctx));
         }
         Notification n = builder.build();

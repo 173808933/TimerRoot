@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 配对码在通知栏里输入（Android 13+ 需要运行时授权） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Root manager picker lists installed apps; each selected package is validated on demand. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
 
     <application

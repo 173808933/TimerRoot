@@ -60,19 +60,14 @@ class HttpRangeReader(
         return try {
             val conn = open(url, mapOf("Range" to "bytes=0-0"))
             try {
-                val contentRange = conn.getHeaderField("Content-Range")
-                if (contentRange != null) {
-                    val slash = contentRange.lastIndexOf('/')
-                    if (slash != -1) {
-                        contentRange.substring(slash + 1).trim().toLongOrNull()?.let {
-                            if (it > 0) {
-                                return it
-                            }
-                        }
-                    }
+                if (conn.responseCode != HttpURLConnection.HTTP_PARTIAL) {
+                    return null
                 }
-                val length = conn.contentLengthLong
-                if (length > 0) length else null
+                val contentRange = conn.getHeaderField("Content-Range")
+                val match = contentRange?.let {
+                    Regex("^bytes\\s+0-0/(\\d+)$", RegexOption.IGNORE_CASE).find(it.trim())
+                } ?: return null
+                match.groupValues[1].toLongOrNull()?.takeIf { it > 0 }
             } finally {
                 conn.disconnect()
             }
@@ -83,6 +78,13 @@ class HttpRangeReader(
 
     /** 读 [start, start+size) 这一段；失败返回 null。 */
     fun read(url: String, start: Long, size: Int): ByteArray? {
+        return readWithProgress(url, start, size) { }
+    }
+
+    /** 读取完整 Range，并按实际从 socket 收到的字节数回报进度。 */
+    fun readWithProgress(
+        url: String, start: Long, size: Int, onBytesReceived: (Int) -> Unit
+    ): ByteArray? {
         if (size == 0) {
             return ByteArray(0)
         }
@@ -93,8 +95,18 @@ class HttpRangeReader(
             val conn = open(url, mapOf("Range" to "bytes=$start-${start + size - 1}"))
             try {
                 val code = conn.responseCode
-                if (code == 200 && start > 0) {
-                    // 服务器忽略了 Range，从头开始发的 —— 不能当成分片
+                if (code != HttpURLConnection.HTTP_PARTIAL) {
+                    // 必须收到 206，否则 Range 被忽略或服务端未提供局部响应。
+                    return null
+                }
+                val contentRange = conn.getHeaderField("Content-Range")
+                val match = contentRange?.let {
+                    Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+)$", RegexOption.IGNORE_CASE)
+                        .find(it.trim())
+                } ?: return null
+                if (match.groupValues[1].toLongOrNull() != start
+                    || match.groupValues[2].toLongOrNull() != start + size - 1
+                ) {
                     return null
                 }
                 if (code !in 200..299) {
@@ -109,8 +121,9 @@ class HttpRangeReader(
                         break
                     }
                     total += n
+                    onBytesReceived(n)
                 }
-                if (total == size) buffer else buffer.copyOf(total)
+                if (total == size) buffer else null
             } finally {
                 conn.disconnect()
             }

@@ -1550,35 +1550,48 @@ static void write_ksu_script(void)
         fputs("echo \"[ksu] vivo: riskdetect stop attempted\"\n", f);
     }
     fputs("grep -E '^(Cap|Seccomp)' /proc/self/status\n", f);
-    fputs("KSUD=/data/local/tmp/ksud\n", f);
-    /* /data/app is 0771 for shell, so find cannot list it; pm knows the exact
-     * path and a direct stat on it is allowed. */
-    fputs("if [ ! -x \"$KSUD\" ]; then\n", f);
-    fputs("  for p in me.weishu.kernelsu me.weishu.kernelsu.pr"
-          " com.rifsxd.ksunext com.sukisu.ultra com.resukisu.resukisu"
-          " com.kowx712.supermanager; do\n", f);
-    fputs("    A=$(pm path \"$p\" 2>/dev/null | head -1 | cut -d: -f2)\n", f);
-    fputs("    [ -n \"$A\" ] || continue\n", f);
-    fputs("    D=$(dirname \"$A\")\n", f);
-    fputs("    for abi in arm64 arm; do\n", f);
-    fputs("      [ -x \"$D/lib/$abi/libksud.so\" ] && {"
-          " KSUD=\"$D/lib/$abi/libksud.so\"; break 2; }\n", f);
-    fputs("    done\n", f);
+    /* Prefer the manager's original nativeLibraryDir path recorded by Java. */
+    fputs("KSUD=$(cat /data/local/tmp/ksud.path 2>/dev/null | head -1)\n", f);
+    /* Fallback for older installs: scan every installed package, not a name allowlist. */
+    fputs("find_ksud_in_dir() {\n", f);
+    fputs("  D=$1; MODE=$2; ABIS=$(getprop ro.product.cpu.abilist 2>/dev/null | tr ',' ' ')\n", f);
+    fputs("  [ -n \"$ABIS\" ] || ABIS=$(getprop ro.product.cpu.abi 2>/dev/null)\n", f);
+    fputs("  if [ \"$MODE\" = exact ]; then\n", f);
+    fputs("  for abi in $ABIS; do\n", f);
+    fputs("    case \"$abi\" in arm64-v8a) dirs=\"$abi arm64\";;"
+          " armeabi-v7a) dirs=\"$abi arm\";; *) dirs=\"$abi\";; esac\n", f);
+    fputs("    for dir in $dirs; do p=\"$D/lib/$dir/libksud.so\";"
+          " [ -x \"$p\" ] && { echo \"$p\"; return 0; }; done\n", f);
+    fputs("  done; return 0; fi\n", f);
+    fputs("  best=; bestsize=1048575\n", f);
+    fputs("  for abi in $ABIS; do\n", f);
+    fputs("    case \"$abi\" in arm64-v8a) dirs=\"$abi arm64\";;"
+          " armeabi-v7a) dirs=\"$abi arm\";; *) dirs=\"$abi\";; esac\n", f);
+    fputs("    for dir in $dirs; do for p in \"$D/lib/$dir/\"*.so; do\n", f);
+    fputs("      [ -f \"$p\" ] || continue; size=$(stat -c %s \"$p\" 2>/dev/null)\n", f);
+    fputs("      case \"$size\" in ''|*[!0-9]*) continue;; esac\n", f);
+    fputs("      [ \"$size\" -ge 1048576 ] || continue\n", f);
+    fputs("      if [ \"$size\" -gt \"$bestsize\" ]; then best=$p; bestsize=$size; fi\n", f);
+    fputs("    done; done\n", f);
     fputs("  done\n", f);
-    fputs("fi\n", f);
+    fputs("  [ -n \"$best\" ] && [ -x \"$best\" ] && echo \"$best\"\n", f);
+    fputs("}\n", f);
     fputs("if [ ! -x \"$KSUD\" ]; then\n", f);
-    fputs("  KSUD=$(find /data/app -name libksud.so -path '*/lib/arm64/*'"
-          " 2>/dev/null | head -1)\n", f);
-    fputs("fi\n", f);
-    fputs("if [ ! -x \"$KSUD\" ]; then\n", f);
-    fputs("  KSUD=$(find /data/app -name libksud.so 2>/dev/null | head -1)\n", f);
+    fputs("  for mode in exact large; do\n", f);
+    fputs("    for row in $(pm list packages -f 2>/dev/null); do\n", f);
+    fputs("      case \"$row\" in package:*=*) ;; *) continue;; esac\n", f);
+    fputs("      body=${row#package:}; apk=${body%=*}; D=${apk%/*}\n", f);
+    fputs("      KSUD=$(find_ksud_in_dir \"$D\" \"$mode\");"
+          " [ -x \"$KSUD\" ] && break\n", f);
+    fputs("    done\n", f);
+    fputs("    [ -x \"$KSUD\" ] && break\n", f);
+    fputs("  done\n", f);
     fputs("fi\n", f);
     fputs("[ -x \"$KSUD\" ] || KSUD=/data/adb/ksu/bin/ksud\n", f);
     fputs("[ -x \"$KSUD\" ] || KSUD=/data/local/tmp/timer-ksud\n", f);
     fputs("if [ ! -x \"$KSUD\" ]; then\n", f);
     fputs("  echo '[ksu] ksud missing'; echo KSU_MISSING; exit 1\n", f);
     fputs("fi\n", f);
-    fputs("chmod 755 \"$KSUD\" 2>/dev/null\n", f);
     fputs("echo \"[ksu] ksud=$KSUD size=$(ls -l \"$KSUD\" 2>/dev/null |"
           " awk '{print $5}')\"\n", f);
     fputs("echo \"[ksu] ver=$(\"$KSUD\" --version 2>&1 | head -1)\"\n", f);
@@ -1587,9 +1600,8 @@ static void write_ksu_script(void)
     fputs("KMI=\"${AVER}-${KVER}\"\n", f);
     fprintf(f, "[ -n \"$AVER\" ] || KMI='%s'\n", g_cfg.ksu_kmi);
     fputs("echo \"[ksu] kmi=$KMI uname=$(uname -r)\"\n", f);
-    /* .../<pkg>-<hash>==/lib/arm64/libksud.so: a package name cannot contain
-     * a hyphen, so the last one starts the install-dir suffix.  The sidecar
-     * wins when ksud was copied out of that directory. */
+    /* The sidecar names the package selected by Java; KSUD itself remains the
+     * manager's current installed nativeLibraryDir file, not a copied cache. */
     fputs("PKG=$(cat /data/local/tmp/ksud.pkg 2>/dev/null | head -1)\n", f);
     fputs("[ -n \"$PKG\" ] || PKG=$(basename \"$(dirname \"$(dirname \"$KSUD\")\")\" |"
           " sed 's/-[^-]*==$//')\n", f);

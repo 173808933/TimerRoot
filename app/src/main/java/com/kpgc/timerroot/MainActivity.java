@@ -23,28 +23,34 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.text.InputFilter;
 import android.text.TextUtils;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.EditText;
+import android.widget.ArrayAdapter;
 import android.widget.FrameLayout;
+import android.widget.ListView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Toast;
 import android.widget.TextView;
+import android.widget.ImageView;
 
 import java.io.File;
 import java.util.regex.Pattern;
 import java.util.regex.Matcher;
 import java.io.InputStream;
 import java.io.FileOutputStream;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.Locale;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 
 import com.kpgc.timerroot.adb.AdbFlow;
 import com.kpgc.timerroot.adb.AdbLink;
@@ -75,6 +81,12 @@ import java.lang.reflect.Method;
 public class MainActivity extends Activity {
 
     private static final String TAG = "TimerRoot";
+    private static final String PREF_FIRST_SETUP_COMPLETE = "first_setup_complete";
+    private static final String PREF_FIRST_SETUP_ADB_CONNECTED = "first_setup_adb_connected";
+    private static final String PREF_FIRST_SETUP_PAIRED = "first_setup_paired";
+    private static final String PREF_FIRST_SETUP_MANAGER_SELECTED = "first_setup_manager_selected";
+    private static final String PREF_FIRST_SETUP_MANAGER = "first_setup_manager";
+    private static final String PREF_FIRST_SETUP_CONFIG_PAGE = "first_setup_config_page";
     public static final String ACTION_ADB_CONNECTED =
             "com.kpgc.timerroot.action.ADB_CONNECTED";
     public static final String ACTION_ADB_PAIRED =
@@ -82,7 +94,8 @@ public class MainActivity extends Activity {
     private static final int REQUEST_CODE = 1001;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
+    private static final DateTimeFormatter LOG_CLOCK =
+            DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US);
 
     private IUserService service;
     private boolean bound;
@@ -102,6 +115,25 @@ public class MainActivity extends Activity {
     private volatile String prewarmState = "pending";
     private volatile String prewarmDetail = "";
     private TextView statusPrewarm;
+
+    // 首次启动必须先完成无线调试连接，再导入一份当前设备可用的内核配置。
+    private volatile boolean firstSetupPending;
+    private boolean firstSetupConnected;
+    private boolean firstSetupPaired;
+    private boolean firstSetupManagerSelected;
+    private boolean firstSetupConfigPage;
+    private String firstSetupManager = "";
+    private volatile boolean firstSetupOperationActive;
+    private boolean notificationSettingsOpenedThisRun;
+    private boolean sponsorShownThisLaunch;
+    private FrameLayout firstSetupOverlay;
+    private TextView firstSetupTitle;
+    private TextView firstSetupMessage;
+    private TextView firstSetupStatus;
+    private LinearLayout firstSetupActions;
+    private ProgressBar firstSetupProgressBar;
+    private TextView firstSetupLog;
+    private ScrollView firstSetupLogScroll;
 
     // ---- 状态总览卡 (A) ----
     private TextView statusTitle;
@@ -288,6 +320,20 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         Log.i(TAG, "onCreate");
 
+        android.content.SharedPreferences prefs = getSharedPreferences("timer", MODE_PRIVATE);
+        firstSetupPending = !prefs.getBoolean(PREF_FIRST_SETUP_COMPLETE, false);
+        firstSetupConnected = prefs.getBoolean(PREF_FIRST_SETUP_ADB_CONNECTED, false);
+        firstSetupPaired = prefs.getBoolean(PREF_FIRST_SETUP_PAIRED, false);
+        firstSetupManagerSelected = prefs.getBoolean(PREF_FIRST_SETUP_MANAGER_SELECTED, false);
+        firstSetupManager = prefs.getString(PREF_FIRST_SETUP_MANAGER, "");
+        firstSetupConfigPage = prefs.getBoolean(PREF_FIRST_SETUP_CONFIG_PAGE, false);
+        sponsorShownThisLaunch = savedInstanceState != null
+                && savedInstanceState.getBoolean("sponsor_shown_this_launch", false);
+        if (firstSetupPending) {
+            // 首次向导只允许无线调试；完成后才恢复普通连接方式选择。
+            prefs.edit().putString(PREF_LINK, "adb").apply();
+        }
+
         // 背景模糊：API 31+ 用窗口级模糊，API 30 降级为玻璃 solid alpha 提到 18%。
         // setBackgroundBlur* 是隐藏 API（@hide），不能直接引用（纯 SDK 编译会失败），
         // 故走反射，失败则静默降级为 solid alpha 玻璃。
@@ -326,18 +372,429 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(58), Gravity.BOTTOM);
         root.addView(bottom, barParams);
 
+        firstSetupOverlay = buildFirstSetupOverlay();
+        root.addView(firstSetupOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         setContentView(root);
+        updateFirstSetupOverlay();
         showTab(0);
         refreshDetails();
         applyLinkMode();
         addLog("TimerRoot Next 已就绪");
-        if (safePing() && safePermission() == 0) {
+        if (!firstSetupPending && safePing() && safePermission() == 0) {
             bindService();
         }
-        // 配对码要在通知栏里输入：打开应用就请求一次通知权限。
-        ui.postDelayed(this::requestNotifPermissionOnLaunch, 400);
+        // 冷启动首次直接进入本应用通知开关；Activity 重建时保留当前流程。
+        if (savedInstanceState == null) {
+            ui.postDelayed(this::openNotificationSettingsOnFirstLaunch, 400);
+        }
         // 启动即预准备：ADB 模式下一进应用就在后台部署 timer/conf，点一键 root 时直接复用。
-        ui.postDelayed(this::startPrewarmIfPossible, 800);
+        if (!firstSetupPending) {
+            ui.postDelayed(this::startPrewarmIfPossible, 800);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        outState.putBoolean("sponsor_shown_this_launch", sponsorShownThisLaunch);
+        super.onSaveInstanceState(outState);
+    }
+
+
+    private FrameLayout buildFirstSetupOverlay() {
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setClickable(true);
+        overlay.setFocusable(true);
+        overlay.setBackgroundColor(0xF20A1019);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setPadding(dp(20), dp(24), dp(20), dp(24));
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(20), dp(22), dp(20), dp(18));
+        panel.setBackgroundResource(R.drawable.bg_glass_card);
+
+        firstSetupTitle = new TextView(this);
+        firstSetupTitle.setTextColor(colorTextPrimary);
+        firstSetupTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
+        firstSetupTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        panel.addView(firstSetupTitle);
+
+        firstSetupMessage = new TextView(this);
+        firstSetupMessage.setTextColor(colorTextSecondary);
+        firstSetupMessage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        firstSetupMessage.setLineSpacing(0f, 1.45f);
+        LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        messageParams.topMargin = dp(12);
+        panel.addView(firstSetupMessage, messageParams);
+
+        firstSetupStatus = new TextView(this);
+        firstSetupStatus.setTextColor(colorAmber);
+        firstSetupStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        firstSetupStatus.setLineSpacing(0f, 1.4f);
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusParams.topMargin = dp(12);
+        panel.addView(firstSetupStatus, statusParams);
+
+        firstSetupProgressBar = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        firstSetupProgressBar.setMax(100);
+        firstSetupProgressBar.setProgress(0);
+        firstSetupProgressBar.setIndeterminate(false);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
+        progressParams.topMargin = dp(12);
+        panel.addView(firstSetupProgressBar, progressParams);
+
+        TextView logTitle = new TextView(this);
+        logTitle.setText("导入日志");
+        logTitle.setTextColor(colorTextSecondary);
+        logTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        LinearLayout.LayoutParams logTitleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        logTitleParams.topMargin = dp(10);
+        panel.addView(logTitle, logTitleParams);
+
+        firstSetupLogScroll = new ScrollView(this);
+        firstSetupLogScroll.setFillViewport(true);
+        firstSetupLogScroll.setVerticalScrollBarEnabled(true);
+        firstSetupLog = new TextView(this);
+        firstSetupLog.setText("等待选择 OTA、.conf 或 boot/image 配置来源。\n");
+        firstSetupLog.setTextColor(0xFFE0E8F0);
+        firstSetupLog.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        firstSetupLog.setTypeface(Typeface.MONOSPACE);
+        firstSetupLog.setTextIsSelectable(true);
+        firstSetupLog.setPadding(dp(10), dp(8), dp(10), dp(8));
+        firstSetupLogScroll.addView(firstSetupLog, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        GradientDrawable logBg = new GradientDrawable();
+        logBg.setColor(0xCC080D14);
+        logBg.setCornerRadius(dp(10));
+        logBg.setStroke(dp(1), 0x335F778C);
+        firstSetupLogScroll.setBackground(logBg);
+        LinearLayout.LayoutParams logParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(118));
+        logParams.topMargin = dp(6);
+        panel.addView(firstSetupLogScroll, logParams);
+
+        firstSetupActions = new LinearLayout(this);
+        firstSetupActions.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionsParams.topMargin = dp(18);
+        panel.addView(firstSetupActions, actionsParams);
+
+        scroll.addView(panel, scrollParams);
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER);
+        overlay.addView(scroll, panelParams);
+        return overlay;
+    }
+
+    private TextView firstSetupButton(String text, boolean primary, View.OnClickListener click) {
+        TextView button = new TextView(this);
+        button.setText(text);
+        button.setTextColor(primary ? colorBg : colorTextPrimary);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dp(14), dp(13), dp(14), dp(13));
+        button.setMinimumHeight(dp(48));
+        button.setBackgroundResource(primary
+                ? R.drawable.bg_primary_btn_selector : R.drawable.bg_glass_pill_selector);
+        button.setOnClickListener(click);
+        return button;
+    }
+
+    private void addFirstSetupButton(String text, boolean primary, View.OnClickListener click) {
+        TextView button = firstSetupButton(text, primary, click);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = dp(10);
+        firstSetupActions.addView(button, params);
+    }
+
+    private void updateFirstSetupOverlay() {
+        if (firstSetupOverlay == null) {
+            return;
+        }
+        if (!hasNotificationAccess()) {
+            firstSetupOverlay.setVisibility(View.VISIBLE);
+            firstSetupActions.removeAllViews();
+            firstSetupTitle.setText("先开启通知权限");
+            firstSetupMessage.setText("TimerRoot 需要通知权限来显示无线调试配对通知和输入配对码。" +
+                    "请在系统页面打开本应用的「允许通知」，返回后才能继续使用。");
+            firstSetupStatus.setText("状态：通知权限未开启，应用当前保持锁定");
+            firstSetupProgressBar.setVisibility(View.GONE);
+            firstSetupLogScroll.setVisibility(View.GONE);
+            addFirstSetupButton("打开本应用通知设置", true,
+                    v -> openAppNotificationSettings());
+            return;
+        }
+        if (!firstSetupPending) {
+            firstSetupOverlay.setVisibility(View.GONE);
+            return;
+        }
+        firstSetupOverlay.setVisibility(View.VISIBLE);
+        firstSetupActions.removeAllViews();
+        firstSetupProgressBar.setVisibility(firstSetupConnected ? View.VISIBLE : View.GONE);
+        firstSetupLogScroll.setVisibility(firstSetupConnected ? View.VISIBLE : View.GONE);
+        if (!firstSetupConnected) {
+            firstSetupTitle.setText("首次使用 · 1/3 无线调试");
+            firstSetupMessage.setText("请先打开无线调试并完成配对。点击下方按钮后会进入系统开发者选项；" +
+                    "打开「无线调试」，再点「使用配对码配对设备」，并在通知栏输入配对码。" +
+                    "连接成功后进入管理器选择步骤。首次设置完成前，主界面保持锁定。");
+            if (firstSetupPaired) {
+                firstSetupStatus.setText(adbReadyCache
+                        ? "状态：配对码已验证，无线调试 shell 已连接"
+                        : "状态：配对码已验证，等待无线调试 shell 连接");
+            } else {
+                firstSetupStatus.setText(adbReadyCache
+                        ? "状态：检测到已有连接；仍需完成首次配对步骤"
+                        : "状态：等待打开无线调试并完成配对");
+            }
+            addFirstSetupButton("开启无线调试并配对", true, v -> startAdbPairing());
+        } else {
+            boolean connected = adbReadyCache;
+            boolean keepFailure = firstSetupStatus.getText().toString().startsWith("未完成：");
+            if (!firstSetupOperationActive && !keepFailure) {
+                firstSetupStatus.setText(!connected
+                        ? "状态：无线调试当前未连接，请先重新连接"
+                        : firstSetupConfigPage
+                                ? "状态：选择与本机内核匹配的配置来源"
+                                : firstSetupManagerSelected
+                                        ? "状态：管理器已选择，可进入下一步"
+                                        : "状态：请选择兼容管理器或自动识别");
+            }
+            if (!connected) {
+                firstSetupTitle.setText(firstSetupConfigPage
+                        ? "首次使用 · 3/3 导入内核配置"
+                        : "首次使用 · 2/3 选择 root 管理器");
+                firstSetupMessage.setText(firstSetupConfigPage
+                        ? "无线调试当前未连接。重新连接后选择与本机内核 release 匹配的配置来源。"
+                        : "可搜索全部已安装应用并选择 Root 管理器；应用只验证所选包及其 split APK 是否提供本机 ABI 版 libksud.so，因此不依赖固定包名。也可选择运行时自动识别。");
+                addFirstSetupButton("重新连接 / 打开无线调试", true, v -> startAdbPairing());
+            }
+            if (firstSetupConfigPage) {
+                firstSetupTitle.setText("首次使用 · 3/3 导入内核配置");
+                firstSetupMessage.setText("管理器：" + firstSetupManager + "。本页只负责导入配置；请选择 OTA、现成 .conf，或 boot/image 推导。成功导入与本机 release 匹配的配置后完成首次设置。");
+                addFirstSetupButton("返回：管理器选择", false, v -> {
+                    firstSetupConfigPage = false;
+                    getSharedPreferences("timer", MODE_PRIVATE).edit()
+                            .putBoolean(PREF_FIRST_SETUP_CONFIG_PAGE, false).apply();
+                    updateFirstSetupOverlay();
+                });
+                boolean canImportConfig = connected && firstSetupManagerSelected;
+                addFirstSetupButton("从 OTA 链接推导并导入", canImportConfig,
+                        v -> { if (requireFirstSetupConnection()) promptOtaUrl(); });
+                addFirstSetupButton("导入 .conf 配置", canImportConfig,
+                        v -> { if (requireFirstSetupConnection()) pickConf(); });
+                addFirstSetupButton("从 boot / image 推导并导入", canImportConfig,
+                        v -> { if (requireFirstSetupConnection()) pickImage(); });
+                addFirstSetupButton("打开 ROM 下载站 · roms.lian86.top", false,
+                        v -> openUrl("https://roms.lian86.top/"));
+            } else {
+                firstSetupTitle.setText("首次使用 · 2/3 选择 root 管理器");
+                firstSetupMessage.setText("从已安装应用中搜索并选择 Root 管理器；选择后仅检查该应用及其 split APK 是否提供本机 ABI 版 libksud.so，不依赖固定包名。选择后进入独立配置导入页。");
+                String managerButton = firstSetupManagerSelected
+                        ? "更换管理器（当前：" + firstSetupManager + ")"
+                        : "选择 Root 管理器";
+                addFirstSetupButton(managerButton, true, v -> showManagerPicker());
+                if (firstSetupManagerSelected) {
+                    addFirstSetupButton("下一步：导入内核配置", true, v -> {
+                        firstSetupConfigPage = true;
+                        getSharedPreferences("timer", MODE_PRIVATE).edit()
+                                .putBoolean(PREF_FIRST_SETUP_CONFIG_PAGE, true).apply();
+                        updateFirstSetupOverlay();
+                    });
+                }
+            }
+            if (firstSetupOperationActive) {
+                for (int i = 0; i < firstSetupActions.getChildCount(); i++) {
+                    firstSetupActions.getChildAt(i).setEnabled(false);
+                    firstSetupActions.getChildAt(i).setAlpha(0.45f);
+                }
+            }
+        }
+    }
+
+    private boolean hasNotificationAccess() {
+        if (Build.VERSION.SDK_INT >= 33 && !notifPermissionGranted()) {
+            return false;
+        }
+        return PairingNotification.canShow(this);
+    }
+
+    private void appendFirstSetupLog(String line) {
+        if (line == null || firstSetupLog == null) {
+            return;
+        }
+        ui.post(() -> {
+            if (firstSetupLog == null) {
+                return;
+            }
+            String current = firstSetupLog.getText().toString();
+            String updated = current + line + "\n";
+            if (updated.length() > 12000) {
+                updated = updated.substring(updated.length() - 10000);
+            }
+            firstSetupLog.setText(updated);
+            if (firstSetupLogScroll != null) {
+                firstSetupLogScroll.post(() -> firstSetupLogScroll.fullScroll(View.FOCUS_DOWN));
+            }
+        });
+    }
+
+    private void setFirstSetupProgress(boolean indeterminate, int percent, String status) {
+        ui.post(() -> {
+            if (firstSetupProgressBar != null) {
+                firstSetupProgressBar.setIndeterminate(indeterminate);
+                if (!indeterminate) {
+                    firstSetupProgressBar.setProgress(Math.max(0, Math.min(100, percent)));
+                }
+            }
+            if (firstSetupStatus != null && firstSetupPending) {
+                firstSetupStatus.setText("状态：" + status);
+            }
+        });
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            addLog("打开链接失败：" + t);
+            toast("无法打开链接：" + url);
+        }
+    }
+
+    private void openNotificationSettingsOnFirstLaunch() {
+        updateFirstSetupOverlay();
+        if (!hasNotificationAccess() && !notificationSettingsOpenedThisRun) {
+            openAppNotificationSettings();
+        }
+    }
+
+    private void openAppNotificationSettings() {
+        Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+        try {
+            notificationSettingsOpenedThisRun = true;
+            startActivity(settings);
+            addLog("[notif] 已打开本应用通知开关设置");
+        } catch (Throwable t) {
+            addLog("[notif] 通知设置入口不可用，回退到应用详情页：" + t);
+            try {
+                Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName()));
+                notificationSettingsOpenedThisRun = true;
+                startActivity(details);
+            } catch (Throwable fallback) {
+                notificationSettingsOpenedThisRun = false;
+                addLog("[notif] 应用详情设置也打不开：" + fallback);
+                toast("请到系统设置中开启 TimerRoot 的通知权限");
+            }
+        }
+    }
+
+    private boolean requireFirstSetupConnection() {
+        if (!firstSetupPending) {
+            return true;
+        }
+        if (!firstSetupManagerSelected || !firstSetupConfigPage) {
+            firstSetupStatus.setText("状态：先完成管理器选择，再进入配置导入页");
+            toast("先完成管理器选择并进入配置页");
+            return false;
+        }
+        if (!firstSetupConnected || !adbReadyCache) {
+            firstSetupStatus.setText("状态：先完成无线调试配对并连接，再导入配置");
+            toast("先完成无线调试配对并连接");
+            return false;
+        }
+        return true;
+    }
+
+    private void markFirstSetupAdbConnected() {
+        if (!firstSetupPending || firstSetupConnected || !firstSetupPaired) {
+            return;
+        }
+        firstSetupConnected = true;
+        getSharedPreferences("timer", MODE_PRIVATE).edit()
+                .putBoolean(PREF_FIRST_SETUP_ADB_CONNECTED, true).apply();
+        addLog("[setup] 首次无线调试配对并连接成功，进入管理器选择步骤");
+        updateFirstSetupOverlay();
+    }
+
+    private void markFirstSetupPairingConfirmed() {
+        if (!firstSetupPending || firstSetupPaired) {
+            return;
+        }
+        firstSetupPaired = true;
+        getSharedPreferences("timer", MODE_PRIVATE).edit()
+                .putBoolean(PREF_FIRST_SETUP_PAIRED, true).apply();
+        addLog("[setup] 首次无线调试配对码验证成功，等待 shell 连接");
+    }
+
+    private boolean finishFirstSetupAfterImport(String result, String source) {
+        if (!firstSetupPending) {
+            return true;
+        }
+        if (!firstSetupManagerSelected) {
+            firstSetupStatus.setText("未完成：请先选择 KernelSU 系兼容管理器或自动识别");
+            toast("先选择管理器或自动识别");
+            return false;
+        }
+        String text = result == null ? "" : result;
+        if (text.startsWith("导入失败") || text.contains("当前本机为 ")
+                || (text.contains("不匹配") && !text.contains("与本机一致"))) {
+            String message = text.startsWith("导入失败") ? text.split("\\n", 2)[0]
+                    : "配置已保存，但与当前内核 release 不匹配；请选择匹配的 OTA、.conf 或 boot/image 重试。";
+            if (firstSetupProgressBar != null) {
+                firstSetupProgressBar.setIndeterminate(false);
+            }
+            firstSetupStatus.setText("未完成：" + message);
+            appendFirstSetupLog("导入未完成：" + message);
+            toast(message);
+            return false;
+        }
+        firstSetupPending = false;
+        firstSetupConfigPage = false;
+        getSharedPreferences("timer", MODE_PRIVATE).edit()
+                .putBoolean(PREF_FIRST_SETUP_COMPLETE, true)
+                .putBoolean(PREF_FIRST_SETUP_ADB_CONNECTED, true)
+                .putBoolean(PREF_FIRST_SETUP_PAIRED, true)
+                .putBoolean(PREF_FIRST_SETUP_CONFIG_PAGE, false)
+                .apply();
+        firstSetupOverlay.setVisibility(View.GONE);
+        showTab(0);
+        appendFirstSetupLog("配置导入成功，release 校验通过；首次设置完成。");
+        setFirstSetupProgress(false, 100, "配置导入成功");
+        addLog("[setup] 首次设置完成，配置来源=" + source + "；后续启动跳过向导");
+        toast("首次设置完成");
+        return true;
+    }
+
+    private void showFirstSetupError(String message) {
+        if (!firstSetupPending || firstSetupStatus == null) {
+            return;
+        }
+        ui.post(() -> {
+            if (firstSetupPending && firstSetupStatus != null) {
+                if (firstSetupProgressBar != null) {
+                    firstSetupProgressBar.setIndeterminate(false);
+                }
+                firstSetupStatus.setText("未完成：" + message);
+            }
+        });
+        appendFirstSetupLog("错误：" + message);
     }
 
     /**
@@ -682,7 +1139,18 @@ public class MainActivity extends Activity {
 
         ScrollView details = new ScrollView(this);
         details.setFillViewport(false);
-        details.setVerticalScrollBarEnabled(false);
+        details.setVerticalScrollBarEnabled(true);
+        details.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
+        details.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        details.setOnTouchListener((view, event) -> {
+            ViewParent parent = view.getParent();
+            if (parent != null) {
+                int action = event.getActionMasked();
+                parent.requestDisallowInterceptTouchEvent(action == android.view.MotionEvent.ACTION_DOWN
+                        || action == android.view.MotionEvent.ACTION_MOVE);
+            }
+            return false;
+        });
         rootProgressLog = new TextView(this);
         rootProgressLog.setTextColor(colorTextSecondary);
         rootProgressLog.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -709,7 +1177,7 @@ public class MainActivity extends Activity {
             confirmOneTap();
         });
         card.addView(actionOneTapBtn);
-        actionOneTapHint = actionHint(R.string.action_ksu);
+        actionOneTapHint = actionHint(R.string.action_ksu_hint);
         card.addView(actionOneTapHint);
         card.addView(spacer(10));
 
@@ -1270,7 +1738,7 @@ public class MainActivity extends Activity {
                 rootOpen = true;
             } else if (key.equals("build") && !value.equals(serviceBuild)) {
                 serviceBuild = value;
-                addLog("用户服务版本：" + value);
+                addLog("运行组件版本：" + value);
             }
         }
     }
@@ -1280,8 +1748,119 @@ public class MainActivity extends Activity {
         super.onResume();
         PairingReceiver.UI_LOG = this::addLog;
         PairingReceiver.UI_STATE_CHANGED = this::onAdbPairingFinished;
+        updateFirstSetupOverlay();
+        maybeShowSponsorDialog();
         refreshDetails();
         refreshAdbStatus();
+    }
+
+    private void maybeShowSponsorDialog() {
+        // 首次进入无通知权限时先让用户落到系统设置；返回应用后仍显示赞助弹窗，
+        // 即使用户暂未打开通知，向导遮罩仍会锁住主界面并允许再次进入设置。
+        if (sponsorShownThisLaunch || isFinishing()
+                || (!hasNotificationAccess() && !notificationSettingsOpenedThisRun)) {
+            return;
+        }
+        long hideUntil = getSharedPreferences("timer", MODE_PRIVATE)
+                .getLong("sponsor_hide_until_ms", 0L);
+        if (System.currentTimeMillis() < hideUntil) {
+            sponsorShownThisLaunch = true;
+            return;
+        }
+        sponsorShownThisLaunch = true;
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(8), dp(18), dp(8));
+
+        TextView appeal = new TextView(this);
+        appeal.setText("各位大哥大姐帅哥美女行行好，软件开发不易需要资金维持生活希望各位支持一下小弟");
+        appeal.setTextColor(colorTextPrimary);
+        appeal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        appeal.setLineSpacing(0f, 1.4f);
+        content.addView(appeal);
+
+        TextView walletTitle = new TextView(this);
+        walletTitle.setText("USDT 钱包（TRC-20）");
+        walletTitle.setTextColor(colorTextSecondary);
+        walletTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams walletTitleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        walletTitleParams.topMargin = dp(12);
+        content.addView(walletTitle, walletTitleParams);
+
+        TextView wallet = new TextView(this);
+        wallet.setText("TGgQZWAUr8oS4hNEFQ7RMGkPG73ygbqAtf");
+        wallet.setTextColor(0xFF075E9E);
+        wallet.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        wallet.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        wallet.setTextIsSelectable(true);
+        content.addView(wallet);
+        content.addView(firstSetupButton("复制 TRC-20 钱包地址", false, v -> {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("USDT TRC-20",
+                        "TGgQZWAUr8oS4hNEFQ7RMGkPG73ygbqAtf"));
+                toast("钱包地址已复制");
+            }
+        }));
+
+        addSponsorQr(content, "微信支付", R.drawable.sponsor_wechat);
+        addSponsorQr(content, "支付宝", R.drawable.sponsor_alipay);
+        addSponsorQr(content, "原作者 · 松下树数星星", R.drawable.sponsor_author);
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView dialogTitle = new TextView(this);
+        dialogTitle.setText("支持 TimerRoot 后续开发");
+        dialogTitle.setTextColor(0xFF18212B);
+        dialogTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        dialogTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        dialogTitle.setPadding(dp(24), dp(18), dp(24), dp(8));
+
+        AlertDialog sponsorDialog = new AlertDialog.Builder(this)
+                .setCustomTitle(dialogTitle)
+                .setView(scroll)
+                .setPositiveButton("关闭", null)
+                .setNegativeButton("7 天内不再显示", (d, w) -> getSharedPreferences("timer", MODE_PRIVATE)
+                        .edit().putLong("sponsor_hide_until_ms",
+                                System.currentTimeMillis() + TimeUnit.DAYS.toMillis(7)).apply())
+                .create();
+        sponsorDialog.setOnShowListener(d -> {
+            sponsorDialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xFF146C43);
+            sponsorDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xFF405064);
+            if (sponsorDialog.getWindow() != null) {
+                GradientDrawable background = new GradientDrawable();
+                background.setColor(0xFFF5F7FB);
+                background.setCornerRadius(dp(24));
+                sponsorDialog.getWindow().setBackgroundDrawable(background);
+            }
+        });
+        sponsorDialog.show();
+    }
+
+    private void addSponsorQr(LinearLayout parent, String label, int imageResource) {
+        TextView title = new TextView(this);
+        title.setText(label + "收款码");
+        title.setTextColor(colorTextPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.topMargin = dp(14);
+        parent.addView(title, titleParams);
+
+        ImageView image = new ImageView(this);
+        image.setImageResource(imageResource);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setAdjustViewBounds(true);
+        image.setMaxHeight(dp(430));
+        LinearLayout.LayoutParams imageParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        imageParams.topMargin = dp(6);
+        parent.addView(image, imageParams);
     }
 
     @Override
@@ -1291,10 +1870,11 @@ public class MainActivity extends Activity {
         if (intent != null && ACTION_ADB_CONNECTED.equals(intent.getAction())) {
             adbPairingPending = false;
             adbReturnedToApp = true;
-            PairingNotification.cancel(this);
+            markFirstSetupPairingConfirmed();
             /* PairingReceiver 已经用 shellReady() 确认成功，先把主卡片
              * 立即切成已连接；后台状态刷新随后补齐内核字段。 */
             adbReadyCache = true;
+            markFirstSetupAdbConnected();
             showTab(0);
             addLog("[adb] 无线调试授权成功，已返回主界面");
             applyDetails();
@@ -1303,6 +1883,7 @@ public class MainActivity extends Activity {
             adbPairingPending = false;
             adbReadyCache = false;
             adbReturnedToApp = true;
+            markFirstSetupPairingConfirmed();
             adbImmediateConnectRequested.set(true);
             showTab(0);
             addLog("[adb] 首次配对码验证成功，已返回主界面并继续连接");
@@ -1645,16 +2226,21 @@ public class MainActivity extends Activity {
     }
 
     /** 本地镜像：先拷到缓存目录，再走统一的推导入口。 */
-    private void deriveFromImage(Uri uri, String fileName) {
+    private void deriveFromImage(Uri uri, String fileName, long expectedBytes) {
         new Thread(() -> {
             File tmp = new File(getCacheDir(), "boot.img");
             try {
                 addLog("正在读取 " + fileName + " …");
+                appendFirstSetupLog("正在读取 boot/image：" + fileName);
+                setFirstSetupProgress(expectedBytes > 0, 0,
+                        expectedBytes > 0 ? "正在读取镜像…" : "正在读取镜像（来源未提供文件长度）…");
                 long total = 0;
+                long lastPercent = -1;
                 try (InputStream in = getContentResolver().openInputStream(uri);
                      FileOutputStream out = new FileOutputStream(tmp)) {
                     if (in == null) {
                         addLog("推导失败：读不到文件");
+                        showFirstSetupError("读不到所选 boot/image 文件");
                         return;
                     }
                     byte[] buf = new byte[1 << 20];
@@ -1662,19 +2248,52 @@ public class MainActivity extends Activity {
                     while ((n = in.read(buf)) > 0) {
                         out.write(buf, 0, n);
                         total += n;
+                        if (expectedBytes > 0) {
+                            // 读到提供器声明长度之前不报 100%；只有确认 EOF 后才标记完成。
+                            int percent = (int) Math.min(99L, total * 100L / expectedBytes);
+                            setFirstSetupProgress(false, percent, "复制镜像 "
+                                    + formatTransferBytes(total) + " / "
+                                    + formatTransferBytes(expectedBytes) + "（" + percent + "%）");
+                            if (percent != lastPercent) {
+                                lastPercent = percent;
+                                appendFirstSetupLog("复制镜像：" + formatTransferBytes(total) + " / "
+                                        + formatTransferBytes(expectedBytes) + "（" + percent + "%）");
+                            }
+                        } else {
+                            setFirstSetupProgress(true, 0,
+                                    "读取镜像 " + formatTransferBytes(total) + "（总长度未知）");
+                        }
                         if (total > 512L * 1024 * 1024) {
                             addLog("推导失败：文件超过 512 MB，不像是 boot.img");
+                            showFirstSetupError("文件超过 512 MB，不像是 boot/image");
                             return;
                         }
                     }
                 }
+                if (expectedBytes > 0 && total != expectedBytes) {
+                    appendFirstSetupLog("文件提供器声明长度 " + formatTransferBytes(expectedBytes)
+                            + "，实际读取 " + formatTransferBytes(total)
+                            + "；后续以实际读取长度为准。");
+                }
+                setFirstSetupProgress(false, 100,
+                        "镜像复制完成，共 " + formatTransferBytes(total));
                 addLog("镜像已就位（" + total + " 字节），开始解析，可能要几十秒…");
+                appendFirstSetupLog("镜像读取完成，共 " + formatTransferBytes(total)
+                        + "；开始解析，解析阶段使用不定进度。");
+                setFirstSetupProgress(true, 0, "镜像读取完成，正在解析…");
                 deriveFromFile(tmp, fileName);
             } catch (Throwable t) {
                 addLog("推导失败：" + t);
+                showFirstSetupError("读取或推导 boot/image 失败：" + t.getMessage());
             } finally {
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();
+                ui.post(() -> {
+                    firstSetupOperationActive = false;
+                    if (firstSetupPending) {
+                        updateFirstSetupOverlay();
+                    }
+                });
             }
         }).start();
     }
@@ -1692,26 +2311,44 @@ public class MainActivity extends Activity {
         input.setText("");
         final String last = getSharedPreferences("timerroot", MODE_PRIVATE)
                 .getString("ota_url", "");
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.addView(input);
+        TextView downloadSite = new TextView(this);
+        downloadSite.setText("没有 OTA 链接？点此打开 ROM 下载站：roms.lian86.top");
+        downloadSite.setTextColor(0xFF78C8FF);
+        downloadSite.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        downloadSite.setPadding(0, dp(8), 0, dp(4));
+        downloadSite.setOnClickListener(v -> openUrl("https://roms.lian86.top/"));
+        form.addView(downloadSite);
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle("从 OTA链接推导")
                 .setMessage("只下载 boot 分区（通常几十 MB），不会整包下载几个 GB。\n"
                         + "支持直链 payload.bin，也支持 payload.bin 以 Stored 方式存放的 OTA zip。")
-                .setView(input)
-                .setPositiveButton("开始", (d, w) -> {
-                    String url = input.getText().toString().trim();
-                    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                        toast("请输入 http/https 链接");
-                        return;
-                    }
-                    showTab(1);
-                    deriveFromOta(url);
-                })
+                .setView(form)
+                .setPositiveButton("开始", null)
                 .setNegativeButton("取消", null);
         if (!last.isEmpty()) {
             // 有记录才给这个按钮；点了只把文本填进去，不关对话框
             builder.setNeutralButton("上次", null);
         }
         AlertDialog dialog = builder.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String url = input.getText().toString().trim();
+            if (!url.regionMatches(true, 0, "http://", 0, 7)
+                    && !url.regionMatches(true, 0, "https://", 0, 8)) {
+                input.setError("请输入 http/https OTA 链接");
+                showFirstSetupError("请输入 http/https OTA 链接");
+                return;
+            }
+            dialog.dismiss();
+            showTab(1);
+            firstSetupOperationActive = firstSetupPending;
+            updateFirstSetupOverlay();
+            setFirstSetupProgress(true, 0, "已提交 OTA 链接，正在启动下载与解析…");
+            appendFirstSetupLog("开始 OTA 配置导入（URL 查询参数不写入日志）");
+            deriveFromOta(url);
+        });
         if (!last.isEmpty()) {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
                 input.setText(last);
@@ -1720,33 +2357,132 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showImportStatus(String message) {
+        if (!firstSetupPending || firstSetupStatus == null) {
+            return;
+        }
+        ui.post(() -> {
+            if (firstSetupPending && firstSetupStatus != null) {
+                firstSetupStatus.setText("状态：" + message);
+            }
+        });
+    }
+
+    private void updateOtaDownloadProgress(String progressRecord) {
+        String value = progressRecord.substring("[ota-progress]".length()).trim();
+        String[] parts = value.split("/", 2);
+        if (parts.length != 2) {
+            appendFirstSetupLog("进度记录格式异常：" + progressRecord);
+            return;
+        }
+        try {
+            long done = Long.parseLong(parts[0]);
+            long total = Long.parseLong(parts[1]);
+            if (total <= 0) {
+                setFirstSetupProgress(false, 0, "OTA 无需下载 Range 数据，正在解析");
+                return;
+            }
+            int percent = (int) Math.min(100L, done * 100L / total);
+            String line = "OTA 实际下载 " + formatTransferBytes(done) + " / "
+                    + formatTransferBytes(total) + "（" + percent + "%）";
+            setFirstSetupProgress(false, percent, line);
+            appendFirstSetupLog(line);
+        } catch (NumberFormatException e) {
+            appendFirstSetupLog("无法解析 OTA 进度：" + progressRecord);
+        }
+    }
+
+    private static String formatTransferBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024L * 1024) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
     private void deriveFromOta(String url) {
+        final AlertDialog progress;
+        if (firstSetupPending) {
+            // 向导内展示真实日志框/进度条，不能用模态窗把它们盖住。
+            progress = null;
+        } else {
+            progress = new AlertDialog.Builder(this)
+                    .setTitle("OTA 配置处理中")
+                    .setMessage("正在获取 boot 分区并推导配置，请稍候…")
+                    .setCancelable(false)
+                    .create();
+            progress.show();
+        }
+        showImportStatus("正在从 OTA 获取 boot 分区…");
         new Thread(() -> {
             File tmp = new File(getCacheDir(), "boot_ota.img");
             try {
-                addLog("开始从 OTA 拉取 boot：" + url);
+                addLog("开始从 OTA 拉取 boot（URL 查询参数不写入日志）");
                 Class<?> c = Class.forName("com.kpgc.timerroot.ota.OtaBoot");
-                java.util.function.Consumer<String> sink = line -> addLog(line);
+                java.util.function.Consumer<String> sink = line -> {
+                    addLog(line);
+                    if (line.startsWith("[ota-progress]")) {
+                        updateOtaDownloadProgress(line);
+                    } else {
+                        appendFirstSetupLog(line);
+                        showImportStatus(line);
+                    }
+                    if (progress != null) {
+                        ui.post(() -> {
+                            if (progress.isShowing()) {
+                                progress.setMessage(line.startsWith("[ota-progress]")
+                                        ? "正在下载 OTA boot 数据…" : line);
+                            }
+                        });
+                    }
+                };
                 Object r = c.getMethod("fetchBoot", String.class, File.class,
                                 java.util.function.Consumer.class)
                         .invoke(null, url, tmp, sink);
                 String err = String.valueOf(r);
                 if (!err.isEmpty()) {
-                    addLog("OTA 拉取失败：" + err.replace("ERR:", "").trim());
-                    ui.post(() -> toast("OTA 拉取失败，看日志"));
+                    String detail = err.replace("ERR:", "").trim();
+                    addLog("OTA 拉取失败：" + detail);
+                    showFirstSetupError("OTA 拉取失败：" + detail);
+                    ui.post(() -> toast("OTA 拉取失败：" + detail));
                     return;
                 }
                 getSharedPreferences("timerroot", MODE_PRIVATE).edit()
                         .putString("ota_url", url).apply();
                 addLog("boot 分区已下载，开始解析…");
+                appendFirstSetupLog("Range 下载完成；开始解析 boot 镜像，解析阶段显示不定进度。");
+                setFirstSetupProgress(true, 0, "Range 下载完成，正在解析 boot 镜像…");
+                if (progress != null) {
+                    ui.post(() -> {
+                        if (progress.isShowing()) {
+                            progress.setMessage("下载完成，正在解析 boot 镜像…");
+                        }
+                    });
+                }
                 deriveFromFile(tmp, "OTA 链接");
             } catch (ClassNotFoundException e) {
-                addLog("此构建没有内置 OTA 解析（编译时未找到 kotlinc）");
+                String detail = "当前 APK 缺少 OTA 解析模块；可改用 .conf 或 boot/image";
+                addLog(detail);
+                showFirstSetupError(detail);
+                ui.post(() -> toast(detail));
             } catch (Throwable t) {
                 addLog("OTA 推导失败：" + t);
+                showFirstSetupError("OTA 推导失败：" + t.getMessage());
+                ui.post(() -> toast("OTA 推导失败：" + t.getMessage()));
             } finally {
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();
+                ui.post(() -> {
+                    if (progress != null && progress.isShowing()) {
+                        progress.dismiss();
+                    }
+                    firstSetupOperationActive = false;
+                    if (firstSetupPending) {
+                        updateFirstSetupOverlay();
+                    }
+                });
             }
         }).start();
     }
@@ -1759,11 +2495,14 @@ public class MainActivity extends Activity {
             return;
         }
         try {
+            appendFirstSetupLog("开始解析镜像并推导内核配置：" + label);
+            setFirstSetupProgress(true, 0, "正在分析 boot/image 内核结构…");
             Class<?> c = Class.forName("com.kpgc.timerroot.ota.Deriver");
             Object r = c.getMethod("derive", String.class).invoke(null, img.getAbsolutePath());
             String text = String.valueOf(r);
             if (text.startsWith("ERR:")) {
                 addLog("推导失败：" + text.substring(4).trim());
+                showFirstSetupError("推导失败：" + text.substring(4).trim());
                 return;
             }
             Matcher m = Pattern.compile("(?m)^\\s*release\\s*=\\s*\"([^\"]+)\"")
@@ -1774,8 +2513,11 @@ public class MainActivity extends Activity {
                     : service.importConf(rel + ".conf", text);
             addLog("推导完成（release=" + rel + "，来源 " + label + "）\n" + res);
             ui.post(() -> {
-                toast("已生成并导入：" + rel);
-                if (!res.startsWith("导入失败")) {
+                boolean setupAccepted = finishFirstSetupAfterImport(res, label);
+                if (!firstSetupPending || setupAccepted) {
+                    toast("已生成并导入：" + rel);
+                }
+                if (!res.startsWith("导入失败") && (!firstSetupPending || setupAccepted)) {
                     // 新 conf 已落地，自动重跑一次准备，换掉 /data/local/tmp/timer.conf
                     autoPrepared = false;
                     shizukuPrepared = false;
@@ -1786,10 +2528,21 @@ public class MainActivity extends Activity {
                 }
             });
         } catch (ClassNotFoundException e) {
-            addLog("此构建没有内置推导（编译时未找到 kotlinc）；"
-                    + "请用 PC 的 cve98260_auto.py 生成后再点「导入配置」");
+            String detail = "当前 APK 缺少配置推导模块；请选择 .conf 导入";
+            addLog(detail);
+            showFirstSetupError(detail);
+            ui.post(() -> toast(detail));
         } catch (Throwable t) {
             addLog("推导失败：" + t);
+            showFirstSetupError("配置推导失败：" + t.getMessage());
+            ui.post(() -> toast("配置推导失败：" + t.getMessage()));
+        } finally {
+            ui.post(() -> {
+                firstSetupOperationActive = false;
+                if (firstSetupPending) {
+                    updateFirstSetupOverlay();
+                }
+            });
         }
     }
 
@@ -1839,12 +2592,21 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        if ((request != REQ_CONF && request != REQ_IMG) || result != RESULT_OK
-                || data == null || data.getData() == null) {
+        if (request != REQ_CONF && request != REQ_IMG) {
+            return;
+        }
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            if (firstSetupPending) {
+                firstSetupOperationActive = false;
+                firstSetupStatus.setText("状态：文件选择已取消，可重新选择配置来源");
+                appendFirstSetupLog("文件选择已取消，向导仍停留在配置导入步骤。");
+                updateFirstSetupOverlay();
+            }
             return;
         }
         final Uri uri = data.getData();
         String name = "imported.conf";
+        long expectedImageBytes = -1L;
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
@@ -1854,19 +2616,32 @@ public class MainActivity extends Activity {
                         name = s;
                     }
                 }
+                int sizeIndex = c.getColumnIndex(OpenableColumns.SIZE);
+                if (request == REQ_IMG && sizeIndex >= 0 && !c.isNull(sizeIndex)) {
+                    expectedImageBytes = c.getLong(sizeIndex);
+                }
             }
         } catch (Throwable ignored) {
             // 名字拿不到就退回默认名，conf 里的 release 才是关键
         }
         final String fileName = name;
         if (request == REQ_IMG) {
-            deriveFromImage(uri, fileName);
+            firstSetupOperationActive = firstSetupPending;
+            updateFirstSetupOverlay();
+            appendFirstSetupLog("选择镜像文件：" + fileName + ""
+                    + (expectedImageBytes > 0 ? "（" + formatTransferBytes(expectedImageBytes) + "）" : ""));
+            deriveFromImage(uri, fileName, expectedImageBytes);
             return;
         }
+        firstSetupOperationActive = firstSetupPending;
+        updateFirstSetupOverlay();
+        appendFirstSetupLog("开始导入配置文件：" + fileName);
+        setFirstSetupProgress(true, 0, "正在读取并校验 .conf 配置…");
         new Thread(() -> {
             try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) {
                     addLog("导入失败：读不到文件");
+                    showFirstSetupError("读不到所选配置文件");
                     return;
                 }
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
@@ -1876,6 +2651,7 @@ public class MainActivity extends Activity {
                     bos.write(buf, 0, n);
                     if (bos.size() > 256 * 1024) {
                         addLog("导入失败：文件超过 256 KB，不像 conf");
+                        showFirstSetupError("文件超过 256 KB，不像 .conf");
                         return;
                     }
                 }
@@ -1884,9 +2660,14 @@ public class MainActivity extends Activity {
                         ? AdbFlow.importConf(this, fileName, text)
                         : service.importConf(fileName, text);
                 addLog(r);
+                appendFirstSetupLog(r.replace("\n", " · "));
                 ui.post(() -> {
+                    boolean setupAccepted = finishFirstSetupAfterImport(r, fileName);
                     toast(r.split("\n")[0]);
-                    if (!r.startsWith("导入失败")) {
+                    if (!firstSetupPending && setupAccepted) {
+                        setFirstSetupProgress(false, 100, "配置导入完成");
+                    }
+                    if (!r.startsWith("导入失败") && (!firstSetupPending || setupAccepted)) {
                         autoPrepared = false;
                         shizukuPrepared = false;
                         adbPrepared = false;
@@ -1897,6 +2678,14 @@ public class MainActivity extends Activity {
                 });
             } catch (Throwable t) {
                 addLog("导入失败：" + t);
+                showFirstSetupError("配置导入失败：" + t.getMessage());
+            } finally {
+                ui.post(() -> {
+                    firstSetupOperationActive = false;
+                    if (firstSetupPending) {
+                        updateFirstSetupOverlay();
+                    }
+                });
             }
         }).start();
     }
@@ -1951,6 +2740,7 @@ public class MainActivity extends Activity {
         if (cmd == null || cmd.trim().isEmpty()) {
             return;
         }
+        toast("正在扫描已安装管理器及 split APK…");
         new Thread(() -> {
             try {
                 String out = adbMode()
@@ -2082,6 +2872,10 @@ public class MainActivity extends Activity {
     }
 
     private void setLinkMode(String mode) {
+        if (firstSetupPending && !"adb".equals(mode)) {
+            toast("首次设置完成前必须使用无线调试");
+            return;
+        }
         getSharedPreferences("timer", MODE_PRIVATE).edit()
                 .putString(PREF_LINK, mode).apply();
         applyLinkMode();
@@ -2107,6 +2901,10 @@ public class MainActivity extends Activity {
     }
 
     private void showLinkPicker() {
+        if (firstSetupPending) {
+            toast("先完成首次设置");
+            return;
+        }
         final String[] labels = {
                 "Shizuku（装 Shizuku 并授权）",
                 "ADB 直连（不装 Shizuku，用无线调试）"
@@ -2192,7 +2990,7 @@ public class MainActivity extends Activity {
         prepareWirelessAdbFastPath();
         adbSkipSettingsJump = false;
         armWirelessToggleReturn();
-        if (adbSkipSettingsJump) {
+        if (adbSkipSettingsJump && !(firstSetupPending && !firstSetupPaired)) {
             /* 无线调试本来就开着、且已经授权过：已自动连接并回主界面，
              * 这时再跳设置页等于把用户又拽回去，直接取消这一跳。 */
             adbSkipSettingsJump = false;
@@ -2754,12 +3552,16 @@ public class MainActivity extends Activity {
                     }
                     adbReadyCache = f;
                     adbLastSuccessfulProbeAt = f ? SystemClock.elapsedRealtime() : 0;
+                    if (f) {
+                        markFirstSetupAdbConnected();
+                    }
+                    updateFirstSetupOverlay();
                     if (!f) {
                         clearAdbRuntimeState();
                     }
                     if (f) {
                         adbPairingPending = false;
-                        PairingNotification.cancel(this);
+                        // PairingReceiver 已用最终通知替换配对输入通知；成功状态要留在通知栏。
                     }
                     if (f && adbWirelessHintActive) {
                         adbWirelessHintActive = false;
@@ -2934,7 +3736,6 @@ public class MainActivity extends Activity {
         adbReturnedToApp = true;
         adbImmediateConnectRequested.set(true);
         addLog("[adb] 配对完成：立即主动连接无线调试，并快速切回主界面");
-        PairingNotification.cancel(this);
         returnToAppHome();
         // 配对刚完成，正好是预准备最值钱的时机：timer 先落地，点一键 root 就不用等部署。
         startPrewarmIfPossible();
@@ -2997,58 +3798,140 @@ public class MainActivity extends Activity {
         return mgr + "（点一下换）";
     }
 
-    /** 列出设备上所有可用管理器，选一个写进覆盖文件。 */
+    /** 展示全部已安装应用供搜索，选择后仅验证目标包及其 split APK。 */
     private void showManagerPicker() {
-        if (adbMode() ? !adbReadyCache : service == null) {
-            if (adbMode()) {
-                toast("先把无线调试配对连上");
-                return;
-            }
-            toast("连 Shizuku…");
-            bindService();
-            return;
-        }
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminate(true);
+        int padding = dp(24);
+        spinner.setPadding(padding, padding, padding, padding);
+        AlertDialog scanning = new AlertDialog.Builder(this)
+                .setTitle("读取应用列表")
+                .setMessage("正在读取可搜索的已安装应用清单…")
+                .setView(spinner)
+                .setCancelable(false)
+                .create();
+        scanning.show();
+
         new Thread(() -> {
-            String raw;
+            String error = "";
+            ArrayList<RootManagerChoice> choices = new ArrayList<>();
             try {
-                raw = adbMode() ? AdbFlow.ksuManagers(this) : service.ksuManagers();
+                choices.add(new RootManagerChoice("auto", "自动识别（运行时扫描）"));
+                android.content.pm.PackageManager pm = getPackageManager();
+                for (android.content.pm.ApplicationInfo app : pm.getInstalledApplications(0)) {
+                    String pkg = app.packageName;
+                    if (pkg == null || pkg.isEmpty() || getPackageName().equals(pkg)) {
+                        continue;
+                    }
+                    int systemFlags = android.content.pm.ApplicationInfo.FLAG_SYSTEM
+                            | android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP;
+                    if ((app.flags & systemFlags) != 0) {
+                        continue;
+                    }
+                    String label;
+                    try {
+                        label = String.valueOf(pm.getApplicationLabel(app)).trim();
+                    } catch (Throwable ignored) {
+                        label = pkg;
+                    }
+                    if (label.isEmpty()) {
+                        label = pkg;
+                    }
+                    choices.add(new RootManagerChoice(pkg, label));
+                }
+                java.util.Collections.sort(choices.subList(1, choices.size()),
+                        (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.label, b.label));
             } catch (Throwable t) {
-                raw = "";
-                addLog("列管理器失败：" + t);
+                error = "读取已安装应用列表失败：" + t;
+                addLog("列 Root 管理器候选失败：" + t);
             }
-            final String list = raw;
+            final String failure = error;
+            final ArrayList<RootManagerChoice> installedChoices = choices;
             ui.post(() -> {
-                ArrayList<String> labels = new ArrayList<>();
-                ArrayList<String> pkgs = new ArrayList<>();
-                labels.add("自动识别（推荐）");
-                pkgs.add("auto");
-                for (String line : list.split("\n")) {
-                    String s1 = line.trim();
-                    if (s1.isEmpty()) {
-                        continue;
-                    }
-                    String[] f = s1.split("\t");
-                    if (f.length < 3) {
-                        continue;
-                    }
-                    labels.add(f[0] + "   [" + f[2] + "]");
-                    pkgs.add(f[0]);
+                if (isFinishing() || isDestroyed()) {
+                    scanning.dismiss();
+                    return;
                 }
-                if (labels.size() == 1) {
-                    toast("没有发现带 libksud.so 的管理器");
+                scanning.dismiss();
+                if (!failure.isEmpty()) {
+                    if (firstSetupPending && firstSetupStatus != null) {
+                        firstSetupStatus.setText("未完成：" + failure);
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle("Root 管理器暂不可用")
+                            .setMessage(failure)
+                            .setPositiveButton("重新检查连接", (d, w) -> {
+                                refreshAdbStatus();
+                                showManagerPicker();
+                            })
+                            .setNegativeButton("关闭", null)
+                            .show();
+                    return;
                 }
-                new AlertDialog.Builder(this)
-                        .setTitle("KernelSU 管理器")
-                        .setItems(labels.toArray(new String[0]),
-                                (d, which) -> applyManager(pkgs.get(which)))
-                        .setNegativeButton("取消", null)
-                        .show();
+                showInstalledRootManagerChoices(installedChoices);
             });
         }).start();
     }
 
+    private void showInstalledRootManagerChoices(ArrayList<RootManagerChoice> choices) {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(4));
+
+        EditText search = new EditText(this);
+        search.setSingleLine(true);
+        search.setHint("搜索应用名称或包名");
+        content.addView(search, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ListView list = new ListView(this);
+        ArrayAdapter<RootManagerChoice> adapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_list_item_1, choices);
+        list.setAdapter(adapter);
+        content.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("选择 Root 管理器")
+                .setView(content)
+                .setNegativeButton("取消", null)
+                .create();
+        list.setOnItemClickListener((parent, view, position, id) -> {
+            RootManagerChoice selected = adapter.getItem(position);
+            if (selected != null) {
+                dialog.dismiss();
+                applyManager(selected.packageName);
+            }
+        });
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                adapter.getFilter().filter(s);
+            }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+        dialog.show();
+    }
+
+    private static final class RootManagerChoice {
+        final String packageName;
+        final String label;
+
+        RootManagerChoice(String packageName, String label) {
+            this.packageName = packageName;
+            this.label = label;
+        }
+
+        @Override
+        public String toString() {
+            return "auto".equals(packageName) ? label : label + "  ·  " + packageName;
+        }
+    }
+
     private void applyManager(String pkg) {
         if (!adbMode() && service == null) {
+            toast("正在连接 Shizuku 用户服务，请授权后重试");
+            bindService();
             return;
         }
         toast("auto".equals(pkg) ? "恢复自动识别…" : "指定 " + pkg + "…");
@@ -3063,8 +3946,23 @@ public class MainActivity extends Activity {
                         : r.startsWith("已指定 " + pkg + "\n");
                 ui.post(() -> {
                     if (success) {
+                        if (firstSetupPending) {
+                            firstSetupManagerSelected = true;
+                            firstSetupManager = "auto".equals(pkg) ? "自动识别" : pkg;
+                            if (firstSetupStatus != null) {
+                                firstSetupStatus.setText("状态：管理器已选择，选择配置来源");
+                            }
+                            getSharedPreferences("timer", MODE_PRIVATE).edit()
+                                    .putBoolean(PREF_FIRST_SETUP_MANAGER_SELECTED, true)
+                                    .putString(PREF_FIRST_SETUP_MANAGER, firstSetupManager)
+                                    .apply();
+                            updateFirstSetupOverlay();
+                        }
                         toast("auto".equals(pkg) ? "已恢复自动识别" : "已指定 " + pkg);
                     } else {
+                        if (firstSetupPending && firstSetupStatus != null) {
+                            firstSetupStatus.setText("未完成：管理器选择失败：" + r.split("\\n", 2)[0]);
+                        }
                         toast(r.split("\\n", 2)[0]);
                     }
                     refreshDetails();
@@ -3091,8 +3989,8 @@ public class MainActivity extends Activity {
      * 仍然留给用户点按钮触发 —— 那一段会清后台、改内核状态，不能替他按下。
      */
     private void startPrewarmIfPossible() {
-        if (prewarmStarted || prewarming || preparing || rootOperationRunning || !adbMode()
-                || adbPrepared) {
+        if (firstSetupPending || prewarmStarted || prewarming || preparing
+                || rootOperationRunning || !adbMode() || adbPrepared) {
             return;
         }
         if (readWirelessDebuggingEnabled() == 0) {
@@ -4276,18 +5174,21 @@ public class MainActivity extends Activity {
                 .processNameSuffix("timer")
                 .debuggable(false)
                 /*
-                 * 每次改 IUserService 都要 +1：Shizuku 只按这个数字判断能不能复用
-                 * 已经跑着的用户服务进程，数字不变就会拿到旧进程的 binder，
-                 * 新加的 AIDL 方法在旧进程里不存在（表现为 unknown transaction）。
+                 * 每次改用户服务实现都要 +1：Shizuku 按该数字复用常驻进程；不变时，
+                 * 已运行进程会继续持有旧代码。新增 AIDL 方法还会表现为 unknown transaction。
                  * 7 -> 8：importConf
                  * 8 -> 9：ksuManagers / setKsuManager
                  * 9 -> 10：内建 su 的验证方式（不再看 /system/bin/su 是否存在）
                  * 10 -> 11：setVivoMode（vivo 收尾开关）
                  * 11 -> 12：writeConf 先删再写（修 timer.conf EACCES）
-                 * 12 -> 13：内置 6.1.157（X7U ColorOS 17）conf
+                 * 12 -> 13：历史上随 APK 增加过机型 conf（当前构建不再内置）
                  * 13 -> 14：快速 su 验证 + 日志尾部轮询
+                 * 14 -> 15：移除 assets/conf 回退，只接受外部导入的精确匹配配置
+                 * 15 -> 16：管理器 split APK / SukiSU Nova 支持
+                 * 16 -> 17：扫描所有包及 split 并按设备 ABI 提取 ksud
+                 * 17 -> 18：自动识别选择延后到下次 Root 操作扫描
                  */
-                .version(14);
+                .version(18);
     }
 
     /** 当前 UI 上的全部日志（导出和复制都用它）。 */
@@ -4351,7 +5252,7 @@ public class MainActivity extends Activity {
             text = "<null>";
         }
         final long eventUptime = SystemClock.elapsedRealtime();
-        final String stamp = clock.format(new Date());
+        final String stamp = LOG_CLOCK.format(LocalTime.now());
         final String thread = Thread.currentThread().getName();
         final String[] lines = text.split("\n", -1);
         StringBuilder sb = new StringBuilder(Math.max(64, text.length() + lines.length * 48));

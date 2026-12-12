@@ -26,10 +26,9 @@ code paths stay untouched for devices that don't use these features.
 - `native/timer.c` (2.6k lines) and `native/build.sh`: a 6.1 port of the
   POSIX-timer exploit, driven entirely by a text profile instead of hard-coded
   offsets.
-- Ships six profiles under `app/src/main/assets/conf/`, one per kernel
-  release (two 6.1.157 builds, three 6.1.141 builds and one 6.6.118). The file name *is* the release;
-  the app picks the one that matches `uname -r` exactly and refuses to start
-  on a kernel it has no profile for.
+- The APK ships no kernel profiles. Import a `.conf` or derive one from an
+  OTA/`boot.img`; the app accepts it only when its `release` exactly matches
+  `uname -r` and stops preparation when no matching profile is available.
 - `UserService.java` gains `rootdExec()` / `suCheck()` / `exportLog()` so one
   race attempt can leave a resident `rootd` alive for the rest of the boot
   instead of gambling again.
@@ -174,20 +173,19 @@ python tools/derive/cve98260_auto.py boot.img --out profiles/
 ```
 
 It prints a verdict (`USABLE` / `INCOMPLETE` / `PATCHED` / `FAIL`) plus
-`<release>.timer.conf`, ready to drop into `app/src/main/assets/conf/`.
+`<release>.timer.conf`, ready to import in the app; no APK rebuild is needed.
 `tools/derive/README.md` documents where every field comes from;
 `tools/derive/PORTING.md` walks through adding a new device.
 
-Verified against four real images. For
-`6.1.141-android14-11-o-g6ed3e67335d5` the generated conf is byte-identical
-to the shipped one apart from the timestamp.
+Verified against four real images. The generated profiles are kept outside
+the APK and imported only on devices with an exact `uname -r` match.
 
 ### Behaviour differences
 
 | Scenario | Upstream | This branch |
 |---|---|---|
-| Device with a built-in conf | works | works, same code path |
-| Device without one | rebuild the APK | import a conf, or derive it from `boot.img` on the phone |
+| Device with a matching imported conf | works | works, same code path |
+| Device without a matching conf | rebuild the APK | import one, or derive it from OTA/`boot.img` |
 | Second attempt in the same boot | — | blocked by `.lock2`; reboot first |
 
 ---
@@ -399,6 +397,24 @@ scripts/build.ps1                                        Gradle-free build
 - [Shizuku](https://github.com/RikkaApps/Shizuku) and
   [Shizuku-API](https://github.com/RikkaApps/Shizuku-API) (Apache-2.0) by Rikka.
 - KernelSU (GPL-2.0) for the late-load path.
+
+## Support
+
+The app's support screen includes WeChat Pay, Alipay, and the original author's appreciation code. The same QR codes are available below:
+
+### WeChat Pay
+
+![WeChat Pay appreciation QR code](app/src/main/res/drawable-nodpi/sponsor_wechat.jpg)
+
+### Alipay
+
+![Alipay appreciation QR code](app/src/main/res/drawable-nodpi/sponsor_alipay.jpg)
+
+### Original author
+
+![Original author's appreciation QR code](app/src/main/res/drawable-nodpi/sponsor_author.jpg)
+
+---
 
 ## License
 

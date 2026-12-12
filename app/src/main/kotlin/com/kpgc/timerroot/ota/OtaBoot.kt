@@ -4,6 +4,9 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import java.util.Locale
 import java.util.function.Consumer
 import kotlin.math.min
@@ -31,6 +34,10 @@ object OtaBoot {
     private const val LOCAL_HEADER_PROBE_SIZE = 256
     /** update_engine 把数据切成 2 MB 左右的 op，超过这个数说明解析错了。 */
     private const val MAX_OP_BYTES = 64L * 1024 * 1024
+    /** 小批量并行拉 Range；实际写入仍按 OTA manifest 次序，保持 extent 覆盖语义。 */
+    private const val MAX_PARALLEL_RANGES = 4
+    /** 限制一批下载结果同时驻留内存；单个 op 仍受 MAX_OP_BYTES 上限约束。 */
+    private const val MAX_PARALLEL_RANGE_BYTES = 16L * 1024 * 1024
 
     /**
      * @return 成功返回 ""，失败返回 "ERR: 原因"
@@ -68,79 +75,112 @@ object OtaBoot {
             val blockSize = PayloadBinUtils.blockSize(manifestBytes)
             val dataBase = payloadStart + PayloadBinUtils.HEADER_SIZE +
                     header.manifestSize + header.signatureSize
-            val totalBytes = ops.sumOf { it.dataLength }
+            if (ops.any { it.type !in setOf(
+                    PayloadBinUtils.OP_ZERO, PayloadBinUtils.OP_DISCARD,
+                    PayloadBinUtils.OP_REPLACE, PayloadBinUtils.OP_REPLACE_XZ,
+                    PayloadBinUtils.OP_REPLACE_BZ
+                ) }) {
+                val type = ops.first { it.type !in setOf(
+                    PayloadBinUtils.OP_ZERO, PayloadBinUtils.OP_DISCARD,
+                    PayloadBinUtils.OP_REPLACE, PayloadBinUtils.OP_REPLACE_XZ,
+                    PayloadBinUtils.OP_REPLACE_BZ
+                ) }.type
+                return "ERR: 不支持的 payload 操作类型 $type"
+            }
+            if (ops.any { it.type in setOf(
+                    PayloadBinUtils.OP_REPLACE, PayloadBinUtils.OP_REPLACE_XZ,
+                    PayloadBinUtils.OP_REPLACE_BZ
+                ) && it.dataLength > MAX_OP_BYTES }) {
+                return "ERR: boot op 长度超过 ${formatSize(MAX_OP_BYTES)}，疑似 manifest 解析错位"
+            }
+            val totalBytes = ops.sumOf {
+                if (it.type in setOf(
+                        PayloadBinUtils.OP_REPLACE, PayloadBinUtils.OP_REPLACE_XZ,
+                        PayloadBinUtils.OP_REPLACE_BZ
+                    )) it.dataLength else 0L
+            }
             log.accept(
                 "boot 共 " + ops.size + " 个 op / " + formatSize(totalBytes) +
-                        "，blockSize=" + blockSize
+                        " 实际 Range 数据，最多并发 " + MAX_PARALLEL_RANGES + " 路，blockSize=" + blockSize
             )
 
             val maxEnd = ops.flatMap { it.destExtents }
                 .maxOfOrNull { (it.startBlock + it.numBlocks) * blockSize }
                 ?: return "ERR: boot 分区长度为 0"
 
-            var done = 0L
-            var lastLog = 0L
+            val downloadedBytes = AtomicLong(0L)
+            val lastProgressLog = AtomicLong(0L)
+            val progressLock = Any()
+            fun reportProgress(force: Boolean = false) {
+                val now = System.nanoTime() / 1_000_000L
+                synchronized(progressLock) {
+                    val done = downloadedBytes.get().coerceAtMost(totalBytes)
+                    val previous = lastProgressLog.get()
+                    if (force || now - previous >= 1000L || done == totalBytes) {
+                        lastProgressLog.set(now)
+                        log.accept("[ota-progress] $done/$totalBytes")
+                    }
+                }
+            }
+            reportProgress(force = true)
             if (outFile.exists() && !outFile.delete()) {
                 return "ERR: 删不掉旧文件 " + outFile.absolutePath
             }
 
-            RandomAccessFile(outFile, "rw").use { raf ->
-                raf.setLength(maxEnd)
-                for (op in ops) {
-                    when (op.type) {
-                        PayloadBinUtils.OP_ZERO, PayloadBinUtils.OP_DISCARD -> {
-                            // setLength 已经把这块填 0
+            val executor = Executors.newFixedThreadPool(MAX_PARALLEL_RANGES)
+            try {
+                RandomAccessFile(outFile, "rw").use { raf ->
+                    raf.setLength(maxEnd)
+                    for (batch in rangeBatches(ops)) {
+                        // 并行的只有 HTTP Range 读取；Future 按 batch 原始顺序消费并写盘，
+                        // 这样即使 extent 重叠也与 update_engine manifest 顺序一致。
+                        val futures = batch.map { op ->
+                            executor.submit(Callable {
+                                if (op.type == PayloadBinUtils.OP_ZERO
+                                    || op.type == PayloadBinUtils.OP_DISCARD
+                                ) {
+                                    ByteArray(0)
+                                } else {
+                                    reader.readWithProgress(
+                                        url, dataBase + op.dataOffset, op.dataLength.toInt()
+                                    ) { count ->
+                                        downloadedBytes.addAndGet(count.toLong())
+                                        reportProgress()
+                                    }
+                                }
+                            })
                         }
-
-                        PayloadBinUtils.OP_REPLACE -> {
-                            if (op.dataLength > MAX_OP_BYTES) {
-                                return "ERR: REPLACE op 长度异常（" + op.dataLength + "），疑似解析错位"
+                        for (index in batch.indices) {
+                            val op = batch[index]
+                            val data = futures[index].get()
+                                ?: return "ERR: 下载 payload op 失败（index=$index, type=${op.type}, " +
+                                        "offset=${op.dataOffset}, length=${op.dataLength}）"
+                            when (op.type) {
+                                PayloadBinUtils.OP_ZERO, PayloadBinUtils.OP_DISCARD -> {
+                                    // setLength 已经把这些 extent 填 0。
+                                }
+                                PayloadBinUtils.OP_REPLACE -> {
+                                    writeExtents(raf, data, op.destExtents, blockSize)
+                                }
+                                PayloadBinUtils.OP_REPLACE_XZ -> {
+                                    val rawSize = op.destExtents.sumOf { it.numBlocks } * blockSize
+                                    val plain = XzDecoder.decode(data, rawSize.toInt())
+                                    writeExtents(raf, plain, op.destExtents, blockSize)
+                                }
+                                PayloadBinUtils.OP_REPLACE_BZ -> {
+                                    val plain = BZip2CompressorInputStream(
+                                        ByteArrayInputStream(data)
+                                    ).use { it.readBytes() }
+                                    writeExtents(raf, plain, op.destExtents, blockSize)
+                                }
                             }
-                            val data = reader.read(
-                                url, dataBase + op.dataOffset, op.dataLength.toInt()
-                            ) ?: return "ERR: 下载 REPLACE 数据失败"
-                            writeExtents(raf, data, op.destExtents, blockSize)
                         }
-
-                        PayloadBinUtils.OP_REPLACE_XZ -> {
-                            if (op.dataLength > MAX_OP_BYTES) {
-                                return "ERR: XZ op 长度异常（" + op.dataLength + "），疑似解析错位"
-                            }
-                            val compressed = reader.read(
-                                url, dataBase + op.dataOffset, op.dataLength.toInt()
-                            ) ?: return "ERR: 下载 XZ 数据失败"
-                            val rawSize = op.destExtents.sumOf { it.numBlocks } * blockSize
-                            val plain = XzDecoder.decode(compressed, rawSize.toInt())
-                            writeExtents(raf, plain, op.destExtents, blockSize)
-                        }
-
-                        PayloadBinUtils.OP_REPLACE_BZ -> {
-                            if (op.dataLength > MAX_OP_BYTES) {
-                                return "ERR: BZ op 长度异常（" + op.dataLength + "），疑似解析错位"
-                            }
-                            val compressed = reader.read(
-                                url, dataBase + op.dataOffset, op.dataLength.toInt()
-                            ) ?: return "ERR: 下载 BZ 数据失败"
-                            val plain = BZip2CompressorInputStream(
-                                ByteArrayInputStream(compressed)
-                            ).use { it.readBytes() }
-                            writeExtents(raf, plain, op.destExtents, blockSize)
-                        }
-
-                        else -> return "ERR: 不支持的 payload 操作类型 " + op.type
-                    }
-                    done += op.dataLength
-                    val now = System.currentTimeMillis()
-                    if (now - lastLog >= 2000) {
-                        lastLog = now
-                        val pct = if (totalBytes > 0) done * 100.0 / totalBytes else 0.0
-                        log.accept(
-                            "下载中 " + formatSize(done) + " / " + formatSize(totalBytes) +
-                                    "（" + String.format(Locale.US, "%.0f", pct) + "%）"
-                        )
                     }
                 }
+            } finally {
+                executor.shutdownNow()
             }
+            reportProgress(force = true)
             if (!outFile.isFile || outFile.length() == 0L) {
                 return "ERR: 写出后文件为空"
             }
@@ -149,6 +189,30 @@ object OtaBoot {
         } catch (e: Throwable) {
             "ERR: " + (e.message ?: e.toString())
         }
+    }
+
+    private fun rangeBatches(ops: List<PayloadBinUtils.PayloadOperation>): List<List<PayloadBinUtils.PayloadOperation>> {
+        val batches = ArrayList<List<PayloadBinUtils.PayloadOperation>>()
+        var batch = ArrayList<PayloadBinUtils.PayloadOperation>()
+        var batchBytes = 0L
+        for (op in ops) {
+            val hasRangeData = op.type == PayloadBinUtils.OP_REPLACE
+                    || op.type == PayloadBinUtils.OP_REPLACE_XZ
+                    || op.type == PayloadBinUtils.OP_REPLACE_BZ
+            val bytes = if (hasRangeData) op.dataLength else 0L
+            if (batch.isNotEmpty() && (batch.size >= MAX_PARALLEL_RANGES
+                        || batchBytes + bytes > MAX_PARALLEL_RANGE_BYTES)) {
+                batches.add(batch)
+                batch = ArrayList()
+                batchBytes = 0L
+            }
+            batch.add(op)
+            batchBytes += bytes
+        }
+        if (batch.isNotEmpty()) {
+            batches.add(batch)
+        }
+        return batches
     }
 
     private fun locatePayloadStart(

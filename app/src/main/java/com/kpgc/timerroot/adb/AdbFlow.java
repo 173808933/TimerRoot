@@ -1,5 +1,7 @@
 package com.kpgc.timerroot.adb;
 
+import com.kpgc.timerroot.BuildConfig;
+
 import android.content.Context;
 import android.os.SystemClock;
 
@@ -25,12 +27,15 @@ public final class AdbFlow {
 
     private static final String TMP = "/data/local/tmp";
     private static final String LOG_READ_END = "__TR_TIMER_LOG_READ_END__";
-    private static final String KSUD = TMP + "/ksud";
+    private static final String KSUD_PATH = TMP + "/ksud.path";
+    private static final String KSUD_LEGACY = TMP + "/ksud";
+    private static final String KSUD_PKG = TMP + "/ksud.pkg";
     private static final String KSUD_OVERRIDE = TMP + "/ksud.pkg.override";
     private static final String KSUD_CHECK_END = "__TR_KSUD_CHECK_END__";
+    private static final String KSUD_SCAN_END = "__TR_KSUD_SCAN_END__";
     private static final String[] KSU_PACKAGES = {
             "me.weishu.kernelsu", "me.weishu.kernelsu.pr", "me.weishu.kernelsu.next",
-            "com.rifsxd.ksunext", "com.sukisu.ultra", "com.resukisu.resukisu",
+            "com.rifsxd.ksunext", "com.sukisu.nova", "com.sukisu.ultra", "com.resukisu.resukisu",
             "org.bakasu.bakasu", "me.yuki.fina", "com.kowx712.supermanager"
     };
     private static final Object ROOT_LOCK = new Object();
@@ -70,34 +75,21 @@ public final class AdbFlow {
             File fc = new File(ext, "timer.conf");
             File oldLog = new File(ext, "last-run.log");
 
-            // 应用导入的 conf 先挑同一份写到外部目录，供"远端没匹配到"时复用。
-            File[] imported = new File(ctx.getFilesDir(), "conf.d")
-                    .listFiles((parent, name) -> name.endsWith(".conf"));
-            File firstImported = imported == null || imported.length == 0 ? null : imported[0];
-            if (firstImported != null) {
-                try (InputStream in = new FileInputStream(firstImported)) {
-                    write(fc, readAll(in));
-                }
-            }
-
-            // 落盘到外部目录（本机侧，~ms），只有"远端那份对不上"时才需要再 push 一次。
+            // 只预置通用 timer；配置按实际 release 单独匹配并推送。
             write(fb, bin);
             String localMd5 = md5(bin);
 
-            String staged = stagePrepare(ctx, fb, fc, oldLog, firstImported != null,
-                    bin.length, localMd5);
+            String staged = stagePrepare(fb, oldLog, bin.length, localMd5);
             long localMs = SystemClock.elapsedRealtime() - t0;
 
-            // 一条命令：校验远端是否已就位 → 不一致才 cp → 取 release / conf / 备份结果。
+            // 一条命令：校验/部署通用 timer，并取 release、匹配的外部 conf 路径和日志备份结果。
             String result = link.exec(staged, 12, "::BEGIN:END::");
             long totalMs = SystemClock.elapsedRealtime() - t0;
             String rel = seg(result, "REL");
             String confPath = seg(result, "CONF");
             String deploy = seg(result, "DEPLOY");
-            boolean deployed = deploy.contains("TIMER_REUSE") || deploy.contains("TIMER_COPIED")
-                    || deploy.contains("CONF_REUSE") || deploy.contains("CONF_COPIED")
-                    || deploy.contains("CONF_MATCH_COPIED");
-            boolean reused = deploy.contains("TIMER_REUSE") && deploy.contains("CONF_REUSE");
+            boolean deployed = deploy.contains("TIMER_REUSE") || deploy.contains("TIMER_COPIED");
+            boolean reused = deploy.contains("TIMER_REUSE");
             addLog(sink, "[adb][prepare] oneShot elapsed_s=" + seconds(totalMs)
                     + " local_s=" + seconds(localMs) + " reply_bytes=" + result.length()
                     + " deploy=" + (deployed ? "ok" : deploy.trim())
@@ -113,26 +105,32 @@ public final class AdbFlow {
             }
             addLog(sink, "[adb] release=" + rel);
             addLog(sink, reused
-                    ? "[adb] /data/local/tmp/timer 与 timer.conf 已在位且 md5 一致，跳过推送"
-                    : "[adb] /data/local/tmp 上的 timer 与本地不一致，已重新推送");
+                    ? "[adb] /data/local/tmp/timer 已在位且 md5 一致，跳过 timer 推送"
+                    : "[adb] /data/local/tmp/timer 与本地不一致，已重新推送 timer");
 
-            byte[] conf = firstImported == null ? null : readBytes(firstImported);
+            byte[] conf;
             if (!confPath.isEmpty()) {
-                // 远端 conf.d 里有 release 完全匹配的那份，优先用它（旧实现同样口径）。
+                // 远端 conf.d 只按 release 精确匹配；读取后再原子更新 timer.conf。
                 addLog(sink, "[adb] conf=" + confPath + "（外部导入）");
-                conf = readBytes(new File(confPath));
-            }
-            if (confPath.isEmpty()) {
-                // 外部 conf.d 没匹配：用应用导入（按 release 过一遍）或内置那份补一次 conf。
-                if (conf == null) {
-                    conf = pickLocalConf(ctx, rel);
+                String text = link.exec("cat " + quote(confPath), 5);
+                if (!rel.equals(confRelease(text))) {
+                    return "conf=none（远端配置与 release=" + rel + " 不匹配；请重新导入）";
                 }
-                if (conf == null) {
-                    conf = localConf(ctx, rel);
+                conf = text.getBytes("UTF-8");
+                String pr = link.exec("cp " + quote(confPath) + " " + TMP
+                        + "/timer.conf.new && chmod 644 " + TMP + "/timer.conf.new"
+                        + " && mv -f " + TMP + "/timer.conf.new " + TMP + "/timer.conf"
+                        + " && echo CONF_OK", 8);
+                if (!pr.contains("CONF_OK")) {
+                    return "部署 conf 失败：" + pr.trim();
                 }
+            } else {
+                // APK 不带机型配置，只从应用已导入配置中选 release 完全匹配的一份。
+                conf = pickLocalConf(ctx, rel);
                 if (conf == null) {
-                    return "conf=none（" + rel + " 没有匹配的配置，先导入或内置一份）";
+                    return "conf=none（" + rel + " 没有匹配配置；请导入 .conf，或从 OTA/boot.img 推导后导入）";
                 }
+                addLog(sink, "[adb] conf=应用导入（release 精确匹配）");
                 write(fc, conf);
                 String pr = link.exec("cp " + quote(fc.getAbsolutePath()) + " " + TMP
                         + "/timer.conf.new && chmod 644 " + TMP + "/timer.conf.new"
@@ -141,7 +139,6 @@ public final class AdbFlow {
                 if (!pr.contains("CONF_OK")) {
                     return "部署 conf 失败：" + pr.trim();
                 }
-                addLog(sink, "[adb] conf=" + fc.getAbsolutePath() + "（应用导入/内置）");
             }
             boolean backedUp = result.contains("BACKUP_OK");
             addLog(sink, "[adb] timer " + bin.length + " B + conf "
@@ -155,14 +152,10 @@ public final class AdbFlow {
     }
 
     /**
-     * 把「取 release、找外部 conf、备份、部署 timer（本地有 conf 时连 conf 一起）」
+     * 把「取 release、找外部 conf、备份、部署通用 timer」
      * 打包成远端一条脚本，用 ::BEGIN:TAG:: 分段，收到后本地再切。
-     *
-     * 口径与旧实现一致：外部 /data/local/tmp/conf.d 里的 conf 优先（旧实现把它
-     * cat 回来覆盖本地）；外部落空时才用应用导入 / 内置 conf 补位（见调用方）。
      */
-    private static String stagePrepare(Context ctx, File fb, File fc, File oldLog,
-                                       boolean haveLocalConf, long timerBytes, String timerMd5) {
+    private static String stagePrepare(File fb, File oldLog, long timerBytes, String timerMd5) {
         return "REL=$(uname -r); "
                 + "echo '::BEGIN:REL::'; echo \"$REL\"; "
                 + "echo '::BEGIN:CONF::'; "
@@ -174,32 +167,16 @@ public final class AdbFlow {
                 + quote(oldLog.getAbsolutePath()) + " 2>/dev/null && echo BACKUP_OK; fi; "
                 // 远端已就位就跳过推送：文件在 /data 持久分区，重启后还在。
                 + "echo '::BEGIN:DEPLOY::'; "
-                + "T=" + TMP + "/timer; C=" + TMP + "/timer.conf; "
+                + "T=" + TMP + "/timer; "
                 + "NEED_T=1; "
                 + "if [ -x \"$T\" ] && [ \"$(stat -c %s \"$T\" 2>/dev/null)\" = '" + timerBytes + "' ]"
                 + " && [ \"$(md5sum \"$T\" 2>/dev/null | cut -d' ' -f1)\" = '" + timerMd5 + "' ]; then"
                 + " NEED_T=0; fi; "
-                + (haveLocalConf
-                ? "NEED_C=1; "
-                + "if [ -s \"$C\" ] && cmp -s " + quote(fc.getAbsolutePath()) + " \"$C\"; then"
-                + " NEED_C=0; elif [ -n \"$MATCH_CONF\" ]; then "
-                + "if [ -s \"$C\" ] && cmp -s \"$MATCH_CONF\" \"$C\"; then NEED_C=0; "
-                + "else cp \"$MATCH_CONF\" \"$C.new\" && chmod 644 \"$C.new\" "
-                + "&& mv -f \"$C.new\" \"$C\" && NEED_C=2; fi; fi;"
-                : "NEED_C=0;")
-                + " "
                 + "if [ $NEED_T = 0 ]; then echo TIMER_REUSE; else "
                 + "cp " + quote(fb.getAbsolutePath()) + " " + TMP + "/timer.new"
                 + " && chmod 755 " + TMP + "/timer.new"
                 + " && mv -f " + TMP + "/timer.new " + TMP + "/timer"
                 + " && echo TIMER_COPIED; fi; "
-                + "if [ " + (haveLocalConf ? "$NEED_C" : "0") + " = 0 ]; then echo CONF_REUSE; "
-                + (haveLocalConf ? "elif [ $NEED_C = 2 ]; then echo CONF_MATCH_COPIED; " : "")
-                + "else "
-                + "cp " + quote(fc.getAbsolutePath()) + " " + TMP + "/timer.conf.new"
-                + " && chmod 644 " + TMP + "/timer.conf.new"
-                + " && mv -f " + TMP + "/timer.conf.new " + TMP + "/timer.conf"
-                + " && echo CONF_COPIED; fi; "
                 + "echo '::BEGIN:END::'";
     }
 
@@ -236,18 +213,6 @@ public final class AdbFlow {
             }
         }
         return null;
-    }
-
-    /** 外部 conf 落空时的本地兜底：内置 assets。 */
-    private static byte[] localConf(Context ctx, String rel) throws Exception {
-        if (rel == null || rel.isEmpty()) {
-            return null;
-        }
-        try (InputStream in = ctx.getAssets().open("conf/" + rel + ".conf")) {
-            return readAll(in);
-        } catch (Throwable t) {
-            return null;
-        }
     }
 
     /**
@@ -326,7 +291,7 @@ public final class AdbFlow {
             String ksudState = prepareKsudForRun(link);
             sink.log("[adb] " + ksudState);
             if (ksudState.startsWith("ksud=指定管理器")
-                    || ksudState.startsWith("ksud=指定包无 libksud.so")) {
+                    || ksudState.startsWith("ksud=指定包无可执行管理器库")) {
                 return "指定的 KernelSU 管理器准备失败：" + ksudState;
             }
             prepareSystem(link, sink);
@@ -630,8 +595,8 @@ public final class AdbFlow {
                     + "printf '__TR_LOG__\\n'; tail -c 32768 " + TMP
                     + "/timer.log 2>/dev/null; "
                     + "printf '__TR_OVERRIDE__\\n'; cat " + KSUD_OVERRIDE
-                    + " 2>/dev/null; printf '__TR_PKG__\\n'; cat " + KSUD
-                    + ".pkg 2>/dev/null; printf '__TR_END__\\n'", 8);
+                    + " 2>/dev/null; printf '__TR_PKG__\\n'; cat " + KSUD_PKG
+                    + " 2>/dev/null; printf '__TR_END__\\n'", 8);
             String selinux = firstLine(section(raw, "__TR_SELINUX__", "__TR_SECCOMP__"));
             String seccomp = firstLine(section(raw, "__TR_SECCOMP__", "__TR_SU__"));
             String su = section(raw, "__TR_SU__", "__TR_LOG__").trim();
@@ -658,7 +623,7 @@ public final class AdbFlow {
             } else {
                 manager = "manual:" + manager;
             }
-            return "build=0.84\nselinux=" + (selinux.isEmpty() ? "unknown" : selinux)
+            return "build=" + BuildConfig.VERSION_NAME + "\nselinux=" + (selinux.isEmpty() ? "unknown" : selinux)
                     + "\nseccomp=" + (seccomp.isEmpty() ? "unknown" : seccomp)
                     + "\nksud=" + ksud + "\nksu=" + (ksuActive ? "active" : "not loaded")
                     + "\nmgr=" + manager + "\nroot=" + (rooted ? "1" : "0") + "\n";
@@ -690,8 +655,12 @@ public final class AdbFlow {
                 return "";
             }
             StringBuilder result = new StringBuilder();
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
             for (String[] apk : listManagerApks(link)) {
-                String source = managerSource(link, apk[0]);
+                if (!seen.add(apk[1])) {
+                    continue;
+                }
+                String source = apk.length > 2 ? apk[2] : "libksud.so";
                 result.append(apk[1]).append('\t').append(apk[0]).append('\t')
                         .append(source).append('\n');
             }
@@ -708,25 +677,32 @@ public final class AdbFlow {
                 return "ADB shell 不可用";
             }
             if (pkg == null || pkg.isEmpty() || "auto".equals(pkg)) {
-                link.exec("rm -f " + KSUD_OVERRIDE, 10);
-                return "已恢复自动识别\n" + prepareKsud(link);
+                link.exec("rm -f " + KSUD_OVERRIDE + " " + KSUD_PATH + " " + KSUD_PKG
+                        + " " + KSUD_LEGACY + " " + KSUD_LEGACY + ".new", 10);
+                return "已恢复自动识别（下次 Root 操作时扫描）";
             }
             if (!pkg.matches("[A-Za-z0-9._]+")) {
                 return "包名不合法：" + pkg;
             }
-            String apk = packageApk(link, pkg);
-            if (apk.isEmpty()) {
+            List<String> apks = packageApks(link, pkg);
+            if (apks.isEmpty()) {
                 return "指定的 " + pkg + " 未安装";
             }
-            String copied = adoptKsud(link, apk, pkg);
-            if (!copied.contains("KSUD_OK")) {
-                return "指定的 " + pkg + " 中没有可用的 libksud.so：" + copied.trim();
+            String selected = "";
+            for (String apk : apks) {
+                selected = adoptKsud(link, apk, pkg);
+                if (selected.contains("KSUD_OK")) {
+                    break;
+                }
+            }
+            if (selected.isEmpty() || !selected.contains("KSUD_OK")) {
+                return "指定的 " + pkg + " 中没有可用的 ksud 原始库路径：" + selected.trim();
             }
             String saved = link.exec("printf '%s' " + quote(pkg) + " > "
                     + KSUD_OVERRIDE + " && echo OVERRIDE_OK", 10);
             return saved.contains("OVERRIDE_OK")
-                    ? "已指定 " + pkg + "\n" + copied.trim()
-                    : "ksud 已更新，但管理器覆盖设置失败：" + saved.trim();
+                    ? "已指定 " + pkg + "\n" + selected.trim()
+                    : "ksud 路径已记录，但管理器覆盖设置失败：" + saved.trim();
         } catch (Throwable t) {
             return "指定管理器失败：" + t;
         }
@@ -989,41 +965,6 @@ public final class AdbFlow {
         }
     }
 
-    private static byte[] pickConf(Context ctx, AdbLink link, String rel, Sink sink)
-            throws Exception {
-        File dir = new File(ctx.getFilesDir(), "conf.d");
-        File[] local = dir.listFiles((parent, name) -> name.endsWith(".conf"));
-        if (local != null) {
-            Arrays.sort(local, (a, b) -> a.getName().compareTo(b.getName()));
-            for (File file : local) {
-                try (InputStream in = new FileInputStream(file)) {
-                    byte[] data = readAll(in);
-                    if (rel.equals(confRelease(new String(data, "UTF-8")))) {
-                        sink.log("[adb] conf=" + file.getName() + "（应用导入）");
-                        return data;
-                    }
-                }
-            }
-        }
-
-        String q = "grep -l 'release *= *\"" + rel + "\"' " + TMP
-                + "/conf.d/*.conf 2>/dev/null | head -1";
-        String path = firstLine(link.exec(q, 5));
-        if (path.startsWith("/")) {
-            String text = link.exec("cat " + quote(path), 5);
-            if (rel.equals(confRelease(text))) {
-                sink.log("[adb] conf=" + path + "（外部导入）");
-                return text.getBytes("UTF-8");
-            }
-        }
-        try (InputStream in = ctx.getAssets().open("conf/" + rel + ".conf")) {
-            sink.log("[adb] conf=assets/conf/" + rel + ".conf（内置）");
-            return readAll(in);
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
     private static String confRelease(String text) {
         Matcher matcher = Pattern.compile("(?m)^\\s*release\\s*=\\s*\"([^\"]+)\"")
                 .matcher(text == null ? "" : text);
@@ -1042,18 +983,19 @@ public final class AdbFlow {
             if (!override.matches("[A-Za-z0-9._]+")) {
                 return "ksud=指定管理器包名无效（" + override + "）";
             }
-            if (override.equals(cachedPkg)) {
-                return "ksud=" + KSUD + "（沿用已指定管理器 " + override + "）";
-            }
-            String apk = packageApk(link, override);
-            if (apk.isEmpty()) {
+            List<String> apks = packageApks(link, override);
+            if (apks.isEmpty()) {
                 return "ksud=指定管理器未安装（" + override + "）";
             }
-            String selected = adoptKsud(link, apk, override);
-            if (selected.contains("KSUD_OK")) {
-                return "ksud=" + KSUD + "（手动指定 " + override + "）";
+            for (String apk : apks) {
+                String selected = adoptKsud(link, apk, override);
+                if (selected.contains("KSUD_OK")) {
+                    return "ksud 路径已刷新（手动指定 " + override + "，来源=" + apk + "）\n"
+                            + selected.trim();
+                }
             }
-            return "ksud=指定包无 libksud.so（" + override + "）；" + selected.trim();
+            return "ksud=指定包无可执行管理器库（" + override + "；已检查 "
+                    + apks.size() + " 个 base/split APK）";
         }
 
         String cached = cachedKsud(link);
@@ -1063,133 +1005,138 @@ public final class AdbFlow {
         return prepareKsudAuto(link);
     }
 
-    /** 默认提权不阻塞在 pm 全量扫描；无缓存时由 timer 的 late-load 自己识别。 */
+    /** 先校验当前安装路径缓存；过期或缺失时再做一次全包动态扫描。 */
     private static String prepareKsudForRun(AdbLink link) {
-        String state = link.exec("if [ -s " + KSUD_OVERRIDE + " ]; then "
-                + "echo OVERRIDE; cat " + KSUD_OVERRIDE + "; echo; "
-                + "if [ -s " + KSUD + " ] && [ -x " + KSUD + " ]; then "
-                + "echo CACHE; cat " + KSUD + ".pkg 2>/dev/null; echo; "
-                + "else echo NOCACHE; fi; "
-                + "elif [ -s " + KSUD + " ] && [ -x " + KSUD + " ]; then "
-                + "echo CACHE; cat " + KSUD + ".pkg 2>/dev/null; echo; "
-                + "else echo DEFER; fi; echo " + KSUD_CHECK_END,
-                3, KSUD_CHECK_END);
-        String[] rows = state.split("\\n", -1);
-        String kind = rows.length == 0 ? "" : rows[0].trim();
-        if ("OVERRIDE".equals(kind)) {
-            String override = rows.length > 1 ? firstLine(rows[1]) : "";
-            String cacheKind = rows.length > 2 ? rows[2].trim() : "";
-            String cachedPkg = rows.length > 3 ? firstLine(rows[3]) : "";
-            return prepareKsud(link, override, "CACHE".equals(cacheKind) ? cachedPkg : "");
-        }
-        if ("CACHE".equals(kind)) {
-            String pkg = rows.length > 1 ? firstLine(rows[1]) : "";
-            return "ksud=" + KSUD + "（沿用现有文件"
-                    + (pkg.isEmpty() ? "" : "，pkg=" + pkg) + "）";
-        }
-        return "ksud=延后识别（由内置 late-load 在内核执行阶段处理）";
+        String override = firstLine(link.exec("cat " + KSUD_OVERRIDE + " 2>/dev/null; echo; echo "
+                + KSUD_CHECK_END, 3, KSUD_CHECK_END));
+        return prepareKsud(link, override, "");
     }
 
-    /** 已经复制过的可执行 ksud 直接复用，避免每次提权重新扫 pm 包。 */
+    /** 缓存只保存原安装路径；验证它仍属于该包当前 base/split 安装目录。 */
     private static String cachedKsud(AdbLink link) {
-        String state = link.exec("if [ -s " + KSUD + " ] && [ -x " + KSUD
-                + " ]; then echo KSUD_CACHE; cat " + KSUD
-                + ".pkg 2>/dev/null; fi", 3);
-        String[] rows = state.split("\\n", 2);
-        if (rows.length == 0 || !"KSUD_CACHE".equals(rows[0].trim())) {
+        String command = "P=$(cat " + KSUD_PATH + " 2>/dev/null); PKG=$(cat " + KSUD_PKG
+                + " 2>/dev/null); A=$(pm path \"$PKG\" 2>/dev/null | head -1 | cut -d: -f2); "
+                + "D=${A%/*}; case \"$P\" in \"$D\"/lib/*) "
+                + "[ -n \"$PKG\" ] && [ -x \"$P\" ] && printf 'KSUD_CACHE\\n%s\\n%s\\n' \"$PKG\" \"$P\";; esac; "
+                + "echo " + KSUD_CHECK_END;
+        String state = link.exec(command, 5, KSUD_CHECK_END);
+        String[] rows = state.split("\\n");
+        if (rows.length < 3 || !"KSUD_CACHE".equals(rows[0].trim())) {
             return "";
         }
-        String pkg = rows.length > 1 ? firstLine(rows[1]) : "";
-        return "ksud=" + KSUD + "（沿用现有文件"
+        String pkg = firstLine(rows[1]);
+        String path = firstLine(rows[2]);
+        return "ksud=" + path + "（当前管理器原始安装路径"
                 + (pkg.isEmpty() ? "" : "，pkg=" + pkg) + "）";
     }
 
     private static String prepareKsudAuto(AdbLink link) {
         for (String[] apk : listManagerApks(link)) {
-            String selected = adoptKsud(link, apk[0], apk[1]);
+            String selected = adoptKsudPath(link, apk[2], apk[1]);
             if (selected.contains("KSUD_OK")) {
-                return "ksud=" + KSUD + "（自动识别 " + apk[1] + "）";
+                return "ksud 自动识别 " + apk[1] + "（直用原安装库）\n" + selected.trim();
             }
         }
-        return "ksud=none（没有发现带 libksud.so 的已知管理器，运行时继续自动扫描）";
+        return "ksud=none（所有已安装包及 split APK 的 nativeLibraryDir 中均未发现 libksud.so 或 ≥1 MiB ELF .so）";
     }
 
+    /** 设备 ABI 顺序中优先精确 libksud.so，再用 ≥1 MiB 最大 ELF .so 兜底。 */
+    private static String ksudFinderShellFunction() {
+        return "find_ksud() { D=$1; ABIS=$2; "
+                + "for abi in $ABIS; do case \"$abi\" in arm64-v8a) dirs=\"$abi arm64\";; "
+                + "armeabi-v7a) dirs=\"$abi arm\";; *) dirs=\"$abi\";; esac; "
+                + "for dir in $dirs; do p=\"$D/lib/$dir/libksud.so\"; "
+                + "[ -x \"$p\" ] && { printf '%s\\n' \"$p\"; return 0; }; done; done; "
+                + "best=; bestsize=1048575; "
+                + "for abi in $ABIS; do case \"$abi\" in arm64-v8a) dirs=\"$abi arm64\";; "
+                + "armeabi-v7a) dirs=\"$abi arm\";; *) dirs=\"$abi\";; esac; "
+                + "for dir in $dirs; do for p in \"$D/lib/$dir/\"*.so; do "
+                + "[ -f \"$p\" ] || continue; size=$(stat -c %s \"$p\" 2>/dev/null); "
+                + "case \"$size\" in ''|*[!0-9]*) continue;; esac; "
+                + "[ \"$size\" -ge 1048576 ] || continue; "
+                + "if [ \"$size\" -gt \"$bestsize\" ]; then best=$p; bestsize=$size; fi; "
+                + "done; done; done; [ -n \"$best\" ] && [ -x \"$best\" ] "
+                + "&& printf '%s\\n' \"$best\"; }\n";
+    }
+
+    private static String installedKsudPath(AdbLink link, String apk) {
+        String command = ksudFinderShellFunction() + "APK=" + quote(apk)
+                + "; D=${APK%/*}; ABIS=$(getprop ro.product.cpu.abilist 2>/dev/null | tr ',' ' '); "
+                + "[ -n \"$ABIS\" ] || ABIS=$(getprop ro.product.cpu.abi 2>/dev/null); "
+                + "find_ksud \"$D\" \"$ABIS\"; echo " + KSUD_CHECK_END;
+        String result = link.exec(command, 10, KSUD_CHECK_END);
+        return firstLine(result);
+    }
+
+    /** Enumerate installed packages and split APK dirs; no package-name allowlist. */
     private static List<String[]> listManagerApks(AdbLink link) {
         ArrayList<String[]> apks = new ArrayList<>();
-        String listing = link.exec("pm list packages -f 2>/dev/null", 20);
+        String scan = ksudFinderShellFunction() + "pm list packages -f 2>/dev/null | while IFS= read -r row; do "
+                + "case \"$row\" in package:*=*) ;; *) continue;; esac; "
+                + "body=${row#package:}; pkg=${body##*=}; apk=${body%=*}; "
+                + "case \"$apk\" in /*.apk) ;; *) continue;; esac; "
+                + "d=${apk%/*}; abis=$(getprop ro.product.cpu.abilist 2>/dev/null | tr ',' ' '); "
+                + "[ -n \"$abis\" ] || abis=$(getprop ro.product.cpu.abi 2>/dev/null); "
+                + "found=$(find_ksud \"$d\" \"$abis\"); "
+                + "[ -n \"$found\" ] && printf '%s\\t%s\\t%s\\n' \"$pkg\" \"$apk\" \"$found\"; "
+                + "done; done; echo " + KSUD_SCAN_END;
+        String listing = link.exec(scan, 180, KSUD_SCAN_END);
         for (String line : listing.split("\\n")) {
             line = line.trim();
-            if (!line.startsWith("package:")) {
+            if (line.isEmpty() || line.startsWith(KSUD_SCAN_END)) {
                 continue;
             }
-            String body = line.substring(8);
-            int equals = body.lastIndexOf('=');
-            if (equals <= 0) {
+            String[] fields = line.split("\\t", 3);
+            if (fields.length < 3 || !fields[0].matches("[A-Za-z0-9._]+")) {
                 continue;
             }
-            String apk = body.substring(0, equals);
-            String pkg = body.substring(equals + 1);
-            if (looksLikeManager(pkg)) {
-                apks.add(new String[]{apk, pkg});
-            }
+            apks.add(new String[]{fields[1], fields[0], fields[2]});
         }
         Collections.sort(apks, (a, b) -> {
+            boolean aExact = new File(a[2]).getName().equals("libksud.so");
+            boolean bExact = new File(b[2]).getName().equals("libksud.so");
+            int exact = Boolean.compare(!aExact, !bExact);
+            if (exact != 0) {
+                return exact;
+            }
             int rank = Integer.compare(packageRank(a[1]), packageRank(b[1]));
             return rank != 0 ? rank : a[1].compareTo(b[1]);
         });
         return apks;
     }
 
-    private static String packageApk(AdbLink link, String pkg) {
+    /** pm path returns the base APK and every installed split APK. */
+    private static List<String> packageApks(AdbLink link, String pkg) {
+        ArrayList<String> result = new ArrayList<>();
         String paths = link.exec("pm path " + quote(pkg) + " 2>/dev/null; echo; echo "
                 + KSUD_CHECK_END, 4, KSUD_CHECK_END);
         for (String line : paths.split("\\n")) {
             line = line.trim();
             if (line.startsWith("package:")) {
                 String apk = line.substring(8).trim();
-                if (!apk.isEmpty()) {
-                    return apk;
+                if (!apk.isEmpty() && !result.contains(apk)) {
+                    result.add(apk);
                 }
             }
         }
-        return "";
-    }
-
-    private static String managerSource(AdbLink link, String apk) {
-        String command = "APK=" + quote(apk) + "; D=${APK%/*}; "
-                + "for abi in arm64 arm; do "
-                + "[ -s \"$D/lib/$abi/libksud.so\" ] && { echo lib/$abi; exit; }; "
-                + "done; echo apk";
-        return firstLine(link.exec(command, 10));
+        return result;
     }
 
     private static String adoptKsud(AdbLink link, String apk, String pkg) {
-        String command = "APK=" + quote(apk) + "; PKG=" + quote(pkg) + "; D=${APK%/*}; T="
-                + KSUD + "; "
-                + "if [ -s \"$T\" ] && [ -x \"$T\" ] "
-                + "&& [ \"$(cat \"$T.pkg\" 2>/dev/null)\" = \"$PKG\" ]; then "
-                + "echo KSUD_OK_CACHED; else "
-                + "rm -f \"$T.new\"; "
-                + "for f in \"$D/lib/arm64/libksud.so\" \"$D/lib/arm/libksud.so\"; do "
-                + "if [ -s \"$f\" ]; then cp -f \"$f\" \"$T.new\" && break; fi; done; "
-                + "if [ ! -s \"$T.new\" ]; then "
-                + "for m in lib/arm64-v8a/libksud.so lib/armeabi-v7a/libksud.so "
-                + "lib/arm64/libksud.so lib/arm/libksud.so; do "
-                + "toybox unzip -p \"$APK\" \"$m\" > \"$T.new\" 2>/dev/null; "
-                + "[ -s \"$T.new\" ] && break; "
-                + "unzip -p \"$APK\" \"$m\" > \"$T.new\" 2>/dev/null; "
-                + "[ -s \"$T.new\" ] && break; done; fi; "
-                + "if [ -s \"$T.new\" ]; then chmod 755 \"$T.new\" && mv -f \"$T.new\" \"$T\" "
-                + "&& printf '%s' \"$PKG\" > \"$T.pkg\" && echo KSUD_OK; "
-                + "else rm -f \"$T.new\"; echo KSUD_MISSING; fi; fi; echo " + KSUD_CHECK_END;
-        return link.exec(command, 30, KSUD_CHECK_END);
+        return adoptKsudPath(link, installedKsudPath(link, apk), pkg);
     }
 
-    private static boolean looksLikeManager(String pkg) {
-        String value = pkg.toLowerCase(java.util.Locale.ROOT);
-        return value.contains("ksu") || value.contains("sukisu") || value.contains("kernelsu")
-                || value.contains("supermanager") || value.contains("bakasu")
-                || value.contains("yuki.fina");
+    private static String adoptKsudPath(AdbLink link, String path, String pkg) {
+        if (path == null || path.isEmpty()) {
+            return "KSUD_MISSING";
+        }
+        String command = "P=" + quote(path) + "; PKG=" + quote(pkg) + "; "
+                + "if [ -s \"$P\" ] && [ -x \"$P\" ]; then "
+                + "printf '%s\\n' \"$P\" > " + KSUD_PATH + " && "
+                + "printf '%s\\n' \"$PKG\" > " + KSUD_PKG + " && "
+                + "rm -f " + KSUD_LEGACY + " " + KSUD_LEGACY + ".new && echo KSUD_OK; "
+                + "else echo KSUD_MISSING; fi; echo " + KSUD_CHECK_END;
+        return link.exec(command, 10, KSUD_CHECK_END);
     }
 
     private static int packageRank(String pkg) {

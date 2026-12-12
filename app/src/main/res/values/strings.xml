@@ -27,7 +27,8 @@
 
     <!-- 主操作 -->
     <string name="action_root">仅 SU Shell</string>
-    <string name="action_ksu">一键 root KernelSU接管root</string>
+    <string name="action_ksu">一键提权 Root</string>
+    <string name="action_ksu_hint">一键提权并尝试加载 KernelSU 管理组件。</string>
     <string name="action_stop">停止</string>
     <string name="action_start_adb">启动</string>
     <string name="adb_pair">配对</string>
