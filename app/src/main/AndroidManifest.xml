@@ -6,6 +6,7 @@
     <!-- OTA 链接推导要联网；没有它 HttpURLConnection 直接抛 SecurityException -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 配对码在通知栏里输入（Android 13+ 需要运行时授权） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Root manager picker lists installed apps; each selected package is validated on demand. -->
@@ -35,6 +36,10 @@
                 <action android:name="com.kpgc.timerroot.action.PAIR" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".UpdateInstallReceiver"
+            android:exported="false" />
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

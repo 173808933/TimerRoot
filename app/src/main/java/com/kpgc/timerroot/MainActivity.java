@@ -126,6 +126,11 @@ public class MainActivity extends Activity {
     private volatile boolean firstSetupOperationActive;
     private boolean notificationSettingsOpenedThisRun;
     private boolean sponsorShownThisLaunch;
+    private boolean sponsorDialogShowing;
+    private boolean installPermissionPromptedThisLaunch;
+    private boolean updateInstallInProgress;
+    private GithubUpdateManager.UpdateInfo pendingGithubUpdate;
+    private File pendingGithubUpdateApk;
     private FrameLayout firstSetupOverlay;
     private TextView firstSetupTitle;
     private TextView firstSetupMessage;
@@ -393,6 +398,7 @@ public class MainActivity extends Activity {
         if (!firstSetupPending) {
             ui.postDelayed(this::startPrewarmIfPossible, 800);
         }
+        checkForGithubUpdates();
     }
 
     @Override
@@ -1750,6 +1756,7 @@ public class MainActivity extends Activity {
         PairingReceiver.UI_STATE_CHANGED = this::onAdbPairingFinished;
         updateFirstSetupOverlay();
         maybeShowSponsorDialog();
+        tryInstallPendingGithubUpdate();
         refreshDetails();
         refreshAdbStatus();
     }
@@ -1759,12 +1766,6 @@ public class MainActivity extends Activity {
         // 即使用户暂未打开通知，向导遮罩仍会锁住主界面并允许再次进入设置。
         if (sponsorShownThisLaunch || isFinishing()
                 || (!hasNotificationAccess() && !notificationSettingsOpenedThisRun)) {
-            return;
-        }
-        long hideUntil = getSharedPreferences("timer", MODE_PRIVATE)
-                .getLong("sponsor_hide_until_ms", 0L);
-        if (System.currentTimeMillis() < hideUntil) {
-            sponsorShownThisLaunch = true;
             return;
         }
         sponsorShownThisLaunch = true;
@@ -1781,6 +1782,35 @@ public class MainActivity extends Activity {
         appeal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         appeal.setLineSpacing(0f, 1.4f);
         content.addView(appeal);
+
+        TextView authorContact = new TextView(this);
+        authorContact.setText("作者 QQ：1029137619");
+        authorContact.setTextColor(0xFF18212B);
+        authorContact.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        authorContact.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        authorContact.setPadding(0, dp(14), 0, dp(4));
+        authorContact.setTextIsSelectable(true);
+        content.addView(authorContact);
+        content.addView(firstSetupButton("复制作者 QQ", false, v -> {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("作者 QQ", "1029137619"));
+                toast("作者 QQ 已复制");
+            }
+        }));
+        TextView feedbackEmail = new TextView(this);
+        feedbackEmail.setText("反馈邮箱：laobinggunzhao@gmail.com");
+        feedbackEmail.setTextColor(0xFF18212B);
+        feedbackEmail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        feedbackEmail.setTextIsSelectable(true);
+        LinearLayout.LayoutParams emailParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        emailParams.topMargin = dp(4);
+        content.addView(feedbackEmail, emailParams);
+        content.addView(firstSetupButton("加入 Telegram 群聊进行反馈", true,
+                v -> openUrl("https://t.me/TimeRootNext")));
+        content.addView(firstSetupButton("发送反馈邮件", false,
+                v -> openUrl("mailto:laobinggunzhao@gmail.com")));
 
         TextView walletTitle = new TextView(this);
         walletTitle.setText("USDT 钱包（TRC-20）");
@@ -1823,14 +1853,16 @@ public class MainActivity extends Activity {
         AlertDialog sponsorDialog = new AlertDialog.Builder(this)
                 .setCustomTitle(dialogTitle)
                 .setView(scroll)
-                .setPositiveButton("关闭", null)
-                .setNegativeButton("7 天内不再显示", (d, w) -> getSharedPreferences("timer", MODE_PRIVATE)
-                        .edit().putLong("sponsor_hide_until_ms",
-                                System.currentTimeMillis() + TimeUnit.DAYS.toMillis(7)).apply())
+                .setPositiveButton("进入应用", null)
                 .create();
+        sponsorDialog.setCancelable(false);
+        sponsorDialog.setCanceledOnTouchOutside(false);
+        sponsorDialog.setOnDismissListener(d -> {
+            sponsorDialogShowing = false;
+            tryInstallPendingGithubUpdate();
+        });
         sponsorDialog.setOnShowListener(d -> {
             sponsorDialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xFF146C43);
-            sponsorDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xFF405064);
             if (sponsorDialog.getWindow() != null) {
                 GradientDrawable background = new GradientDrawable();
                 background.setColor(0xFFF5F7FB);
@@ -1838,7 +1870,76 @@ public class MainActivity extends Activity {
                 sponsorDialog.getWindow().setBackgroundDrawable(background);
             }
         });
+        sponsorDialogShowing = true;
         sponsorDialog.show();
+    }
+
+    private void checkForGithubUpdates() {
+        GithubUpdateManager.checkAndDownload(this, new GithubUpdateManager.Listener() {
+            @Override
+            public void onUpdateReady(GithubUpdateManager.UpdateInfo update, File apk) {
+                pendingGithubUpdate = update;
+                pendingGithubUpdateApk = apk;
+                addLog("[update] GitHub 有新构建 " + update.buildId + "，APK 已下载");
+                toast("已下载更新，正在准备安装");
+                tryInstallPendingGithubUpdate();
+            }
+
+            @Override
+            public void onUpToDate(String buildId) {
+                addLog("[update] GitHub 已是最新构建 " + buildId);
+            }
+
+            @Override
+            public void onError(String message) {
+                addLog("[update] GitHub 检查失败：" + message);
+            }
+        });
+    }
+
+    private void tryInstallPendingGithubUpdate() {
+        if (isFinishing() || sponsorDialogShowing || !sponsorShownThisLaunch
+                || pendingGithubUpdate == null || pendingGithubUpdateApk == null
+                || updateInstallInProgress) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !getPackageManager().canRequestPackageInstalls()) {
+            if (!installPermissionPromptedThisLaunch) {
+                installPermissionPromptedThisLaunch = true;
+                try {
+                    Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(settings);
+                    toast("请允许 TimerRoot 安装更新；返回后将继续安装");
+                } catch (Throwable t) {
+                    addLog("[update] 无法打开安装权限设置：" + t);
+                    toast("请在系统设置中允许 TimerRoot 安装未知应用");
+                }
+            }
+            return;
+        }
+
+        GithubUpdateManager.UpdateInfo update = pendingGithubUpdate;
+        File apk = pendingGithubUpdateApk;
+        pendingGithubUpdate = null;
+        pendingGithubUpdateApk = null;
+        updateInstallInProgress = true;
+        GithubUpdateManager.install(this, apk, update.buildId,
+                new GithubUpdateManager.InstallListener() {
+                    @Override
+                    public void onInstallStarted() {
+                        updateInstallInProgress = false;
+                        addLog("[update] 已交给 Android 安装器确认");
+                    }
+
+                    @Override
+                    public void onInstallError(String message) {
+                        updateInstallInProgress = false;
+                        addLog("[update] 安装启动失败：" + message);
+                        toast("更新安装启动失败：" + message);
+                    }
+                });
     }
 
     private void addSponsorQr(LinearLayout parent, String label, int imageResource) {

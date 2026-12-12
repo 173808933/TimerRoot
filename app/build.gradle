@@ -10,8 +10,12 @@ if (!appVersionPropertiesFile.isFile()) {
 appVersionPropertiesFile.withInputStream { appVersionProperties.load(it) }
 def appVersionName = appVersionProperties.getProperty('VERSION_NAME')?.trim()
 def appVersionCode = appVersionProperties.getProperty('VERSION_CODE')?.trim()?.toInteger()
+def appUpdateBuildId = appVersionProperties.getProperty('UPDATE_BUILD_ID')?.trim()
 if (appVersionName != '1.0.0' || appVersionCode != 100) {
     throw new GradleException('TimerRoot product version is fixed at 1.0.0 (versionCode 100).')
+}
+if (!appUpdateBuildId) {
+    throw new GradleException('Missing UPDATE_BUILD_ID for GitHub update detection.')
 }
 
 android {
@@ -29,6 +33,7 @@ android {
         targetSdk 29
         versionCode appVersionCode
         versionName appVersionName
+        buildConfigField 'String', 'UPDATE_BUILD_ID', "\"${appUpdateBuildId}\""
     }
 
     buildTypes {

@@ -110,17 +110,21 @@ public final class AdbFlow {
 
             byte[] conf;
             if (!confPath.isEmpty()) {
-                // 远端 conf.d 只按 release 精确匹配；读取后再原子更新 timer.conf。
+                // 配置内容随首次部署响应返回，避免再为 cat 发起一次 TLS ADB 往返。
                 addLog(sink, "[adb] conf=" + confPath + "（外部导入）");
-                String text = link.exec("cat " + quote(confPath), 5);
+                String text = seg(result, "CONFDATA");
                 if (!rel.equals(confRelease(text))) {
                     return "conf=none（远端配置与 release=" + rel + " 不匹配；请重新导入）";
                 }
                 conf = text.getBytes("UTF-8");
+                long confDeployT0 = SystemClock.elapsedRealtime();
                 String pr = link.exec("cp " + quote(confPath) + " " + TMP
                         + "/timer.conf.new && chmod 644 " + TMP + "/timer.conf.new"
                         + " && mv -f " + TMP + "/timer.conf.new " + TMP + "/timer.conf"
                         + " && echo CONF_OK", 8);
+                addLog(sink, "[adb][prepare] conf_deploy elapsed_s="
+                        + seconds(SystemClock.elapsedRealtime() - confDeployT0)
+                        + " bytes=" + conf.length + " ok=" + pr.contains("CONF_OK"));
                 if (!pr.contains("CONF_OK")) {
                     return "部署 conf 失败：" + pr.trim();
                 }
@@ -161,6 +165,8 @@ public final class AdbFlow {
                 + "echo '::BEGIN:CONF::'; "
                 + "MATCH_CONF=$(grep -l 'release *= *\"'\"$REL\"'\"' /data/local/tmp/conf.d/*.conf 2>/dev/null | head -1); "
                 + "echo \"$MATCH_CONF\"; "
+                + "echo '::BEGIN:CONFDATA::'; "
+                + "if [ -n \"$MATCH_CONF\" ] && [ -f \"$MATCH_CONF\" ]; then cat \"$MATCH_CONF\"; fi; echo; "
                 + "echo '::BEGIN:BACKUP::'; "
                 + "if [ -s " + TMP + "/timer.log ]; then "
                 + "toybox timeout 1 tail -c 262144 " + TMP + "/timer.log > "
