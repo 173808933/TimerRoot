@@ -33,6 +33,7 @@ import gzip
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -231,6 +232,61 @@ def analyse(path, outdir=None):
         r["verdict"] = "INCOMPLETE"
         return r
 
+    # ---- 文本头对齐（6.6 常见）
+    #
+    # 部分 6.6 的 arm64 Image 经 carve 后前 0x10000 字节是缺的：文件从 _stext 起，
+    # 而 kallsyms 的地址从 _text 起，于是**所有**符号都稳定地落在函数中间，
+    # 偏移量是常数 0x10000 —— 不是解码错误，补零即可，判据是函数头命中率。
+    # 实测 6.6.118-android15-8（Ace 6）：补前 1/60 命中，补后 46/60。
+    def is_prologue(w):
+        if w in (0xd503233f, 0xd503245f, 0xd503249f, 0xd50324df):  # paciasp / bti
+            return True
+        if (w & 0xFFC07FFF) == 0xA9807BFD:   # stp x29,x30,[sp,#-imm]!
+            return True
+        if (w & 0xFF8003FF) == 0xD10003FF:   # sub sp,sp,#imm
+            return True
+        return w == 0x910003FD               # mov x29,sp
+
+    def _probe_gap(im, sm, b):
+        import random as _rnd
+        # 只采样前 8MB 代码段：rodata/initcall/__ksymtab 这些数据符号本来就不落在
+        # 函数头，混进来会把命中率压到 30% 上下，阈值就永远过不了。
+        limit = min(len(im) - 4, 0x800000)
+        items = [(k, v) for k, v in sm.items()
+                 if isinstance(v, int) and 0x10100 < v - b < limit]
+        if len(items) < 40:
+            return 0
+        _rnd.seed(11)
+        sample = _rnd.sample(items, min(60, len(items)))
+
+        def hits(g):
+            n = 0
+            for _k, a in sample:
+                o = a - b - g
+                if 0 <= o < len(im) - 4 and is_prologue(struct.unpack_from("<I", im, o)[0]):
+                    n += 1
+            return n
+
+        base_hit = hits(0)
+        best_g, best_hit = 0, base_hit
+        for g in (0x1000, 0x10000, 0x20000, 0x80000):
+            h = hits(g)
+            if h > best_hit:
+                best_hit, best_g = h, g
+        if best_g and best_hit >= 15 and best_hit >= max(4 * base_hit, int(len(sample) * 0.4)):
+            return best_g
+        return 0
+
+    gap = _probe_gap(img, sym, base)
+    if gap:
+        r["text_gap"] = gap
+        r["notes"].append("镜像前 %#x 字节缺失（文件从 _stext 起），已补零对齐" % gap)
+        img = b"\0" * gap + img
+        try:
+            open(imgp, "wb").write(img)
+        except Exception:
+            pass
+
     # ---- ① 漏洞是否修补
     calls = disasm_calls(img, sym, base, "begin_new_exec")
     def pos(name):
@@ -238,9 +294,15 @@ def analyse(path, outdir=None):
             if nm == name:
                 return off
         return None
-    lock = pos("down_write_killable")
-    if lock is None:
-        lock = pos("mmap_write_lock_killable")
+    # 锁点 = 三者中**最早**出现的那个。
+    # 6.6 把 exec_mmap 拆成独立函数，mmap 写锁进了它内部；begin_new_exec 里另有
+    # 一把无关的 down_write（实测 6.6.118 在 +0x758）。按固定优先级取第一个会抓到
+    # 那把无关的锁，把"先锁后清 timer"误判成"先清 timer 后锁"，即可利用内核报成
+    # 已修补。取最早出现的锁事件才对。
+    cands = [x for x in (pos("down_write_killable"),
+                         pos("mmap_write_lock_killable"),
+                         pos("exec_mmap")) if x is not None]
+    lock = min(cands) if cands else None
     pe = pos("posix_cpu_timers_exit")
     em = pos("exec_mmap")
     r["patch"] = {
