@@ -129,8 +129,10 @@ public class MainActivity extends Activity {
     private boolean sponsorDialogShowing;
     private boolean installPermissionPromptedThisLaunch;
     private boolean updateInstallInProgress;
+    private boolean managerApplyInProgress;
     private GithubUpdateManager.UpdateInfo pendingGithubUpdate;
     private File pendingGithubUpdateApk;
+    private AlertDialog managerApplyDialog;
     private FrameLayout firstSetupOverlay;
     private TextView firstSetupTitle;
     private TextView firstSetupMessage;
@@ -268,6 +270,8 @@ public class MainActivity extends Activity {
     // ---- 日志 (Log 页) ----
     private TextView logText;
     private LinearLayout homePage;
+    private android.widget.ImageView backgroundImage;
+    private int wallpaperIndex;
     private LinearLayout logPage;
     private TextView tabHome;
     private TextView tabLog;
@@ -350,11 +354,11 @@ public class MainActivity extends Activity {
 
         final FrameLayout root = new FrameLayout(this);
         // 背景：风景照（居中裁剪铺满），玻璃卡片叠在其上
-        android.widget.ImageView bg = new android.widget.ImageView(this);
-        bg.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
-        bg.setImageResource(R.drawable.bg_landscape);
-        bg.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        root.addView(bg, new FrameLayout.LayoutParams(
+        backgroundImage = new android.widget.ImageView(this);
+        backgroundImage.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        backgroundImage.setImageResource(R.drawable.bg_landscape);
+        backgroundImage.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        root.addView(backgroundImage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             v.setPadding(0, insets.getSystemWindowInsetTop(), 0,
@@ -906,15 +910,61 @@ public class MainActivity extends Activity {
         page.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 大标题
+        // 夜景控制台头部：品牌、壁纸轮换与清晰的主标题层级
+        LinearLayout masthead = new LinearLayout(this);
+        masthead.setOrientation(LinearLayout.HORIZONTAL);
+        masthead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView brand = new TextView(this);
+        brand.setText("✦  TIMERROOT  /  CONTROL CENTER");
+        brand.setTextColor(0xFFB8F4D5);
+        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        brand.setLetterSpacing(0.08f);
+        masthead.addView(brand, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView wallpaper = new TextView(this);
+        wallpaper.setText("壁纸  ↗");
+        wallpaper.setTextColor(0xFFE1EAE8);
+        wallpaper.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        wallpaper.setGravity(Gravity.CENTER);
+        wallpaper.setPadding(dp(13), dp(9), dp(13), dp(9));
+        wallpaper.setBackgroundResource(R.drawable.bg_glass_pill);
+        wallpaper.setContentDescription("切换背景图片");
+        wallpaper.setOnClickListener(v -> {
+            int[] wallpapers = {R.drawable.bg_landscape, R.drawable.bg_landscape_dawn,
+                    R.drawable.bg_landscape_mountain};
+            wallpaperIndex = (wallpaperIndex + 1) % wallpapers.length;
+            backgroundImage.setImageResource(wallpapers[wallpaperIndex]);
+        });
+        masthead.addView(wallpaper);
+        body.addView(masthead);
+        body.addView(spacer(30));
+
+        TextView eyebrow = new TextView(this);
+        eyebrow.setText("ROOT ACCESS · DEVICE SESSION");
+        eyebrow.setTextColor(0xFF9BD7B8);
+        eyebrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        eyebrow.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        eyebrow.setLetterSpacing(0.12f);
+        body.addView(eyebrow);
         TextView title = new TextView(this);
-        title.setText(R.string.title_home);
-        title.setTextColor(colorTextPrimary);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        title.setText("设备控制台");
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setLineSpacing(0f, 1.3f);
-        body.addView(title);
-        body.addView(spacer(12));
+        title.setLetterSpacing(-0.025f);
+        title.setShadowLayer(dp(12), 0, dp(3), 0x99000000);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.topMargin = dp(5);
+        body.addView(title, titleParams);
+        TextView subtitle = new TextView(this);
+        subtitle.setText("ROOT, made clear.");
+        subtitle.setTextColor(0xFFD3DFDB);
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        subtitle.setLetterSpacing(0.035f);
+        body.addView(subtitle);
+        body.addView(spacer(20));
 
         // ---- A 状态总览卡（置顶不折叠） ----
         body.addView(buildStatusCard());
@@ -1585,7 +1635,7 @@ public class MainActivity extends Activity {
     private LinearLayout buildBottomBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackgroundColor(0xD9FFFFFF);   // 亮色磨砂底，深色 Tab 文字可读
+        bar.setBackgroundColor(0xE6101719);   // 深色浮层导航，与夜景面板统一
         bar.setGravity(Gravity.CENTER_VERTICAL);
         tabHome = tab(R.string.tab_home, v -> showTab(0));
         tabLog = tab(R.string.tab_log, v -> showTab(1));
@@ -1597,8 +1647,8 @@ public class MainActivity extends Activity {
     private void showTab(int index) {
         homePage.setVisibility(index == 0 ? View.VISIBLE : View.GONE);
         logPage.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
-        tabHome.setTextColor(index == 0 ? colorGreen : colorTextWeak);
-        tabLog.setTextColor(index == 1 ? colorGreen : colorTextWeak);
+        tabHome.setTextColor(index == 0 ? 0xFF72E5A7 : colorTextWeak);
+        tabLog.setTextColor(index == 1 ? 0xFF72E5A7 : colorTextWeak);
     }
 
     // ------------------------------------------------------------ widgets
@@ -4030,12 +4080,19 @@ public class MainActivity extends Activity {
     }
 
     private void applyManager(String pkg) {
+        if (managerApplyInProgress) {
+            return;
+        }
         if (!adbMode() && service == null) {
             toast("正在连接 Shizuku 用户服务，请授权后重试");
             bindService();
             return;
         }
-        toast("auto".equals(pkg) ? "恢复自动识别…" : "指定 " + pkg + "…");
+        managerApplyInProgress = true;
+        showManagerApplyProgress(pkg);
+        if (firstSetupPending && firstSetupStatus != null) {
+            firstSetupStatus.setText("状态：正在验证并保存 Root 管理器，请稍候…");
+        }
         new Thread(() -> {
             try {
                 final String r = adbMode()
@@ -4046,6 +4103,11 @@ public class MainActivity extends Activity {
                         ? r.startsWith("已恢复自动识别")
                         : r.startsWith("已指定 " + pkg + "\n");
                 ui.post(() -> {
+                    managerApplyInProgress = false;
+                    dismissManagerApplyProgress();
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
                     if (success) {
                         if (firstSetupPending) {
                             firstSetupManagerSelected = true;
@@ -4070,9 +4132,57 @@ public class MainActivity extends Activity {
                 });
             } catch (Throwable t) {
                 addLog("指定失败：" + t);
-                ui.post(() -> toast("指定失败：" + t));
+                ui.post(() -> {
+                    managerApplyInProgress = false;
+                    dismissManagerApplyProgress();
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (firstSetupPending && firstSetupStatus != null) {
+                        firstSetupStatus.setText("未完成：管理器设置失败：" + t.getMessage());
+                    }
+                    toast("指定失败：" + t.getMessage());
+                });
             }
         }).start();
+    }
+
+    private void showManagerApplyProgress(String pkg) {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.HORIZONTAL);
+        content.setGravity(Gravity.CENTER_VERTICAL);
+        content.setPadding(dp(22), dp(14), dp(22), dp(18));
+
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminate(true);
+        content.addView(spinner, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        TextView message = new TextView(this);
+        String target = "auto".equals(pkg) ? "自动识别" : pkg;
+        message.setText("正在验证并保存「" + target + "」。\n正在与 ADB / Shizuku 通信，通常需要几秒，请稍候…");
+        message.setTextColor(colorTextPrimary);
+        message.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        message.setLineSpacing(0f, 1.25f);
+        LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        messageParams.leftMargin = dp(16);
+        content.addView(message, messageParams);
+
+        managerApplyDialog = new AlertDialog.Builder(this)
+                .setTitle("正在设置 Root 管理器")
+                .setView(content)
+                .setCancelable(false)
+                .create();
+        managerApplyDialog.show();
+    }
+
+    private void dismissManagerApplyProgress() {
+        if (managerApplyDialog != null) {
+            if (managerApplyDialog.isShowing()) {
+                managerApplyDialog.dismiss();
+            }
+            managerApplyDialog = null;
+        }
     }
 
     private void prepare() {
