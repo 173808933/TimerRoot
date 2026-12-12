@@ -3605,6 +3605,21 @@ public class MainActivity extends Activity {
                         rootProgressLog("已取得 uid=0，但 KSU 未加载：" + reason
                                 + "\n—— 管理器提供的 ksud 缺少 late-load 子命令，"
                                 + "换 KernelSU Next / SukiSU 后重试");
+                    } else if (reason != null && reason.contains("conf=none")) {
+                        /*
+                         * 内核没有对应配置。这不是"跑失败"，而是"没有可用的偏移表"——
+                         * 落在"root失败"里会让用户以为设备不支持，只会反复重试。
+                         * Ace 6 上就发生过：8 月构建（g93e223）只有 11 月（gb1422）
+                         * 的 conf，点了十几次都失败。
+                         */
+                        finishRootOperation(false);
+                        statusTitle.setText("缺少该内核的配置");
+                        statusTitle.setTextColor(colorRed);
+                        statusSubtitle.setText("这个内核还没有对应的偏移表，无法安全执行。"
+                                + "\n请把 OTA 全量包链接发出来，或导入一份该内核的 conf 后再试。");
+                        toast("缺少该内核配置，不是设备不支持");
+                        rootProgressLog("未执行：没有匹配的 conf\n" + reason
+                                + "\n—— 需要该内核的 conf（可从 OTA 的 boot.img 推导）");
                     } else {
                         finishRootOperation(false);
                         statusTitle.setText(R.string.status_failed);
