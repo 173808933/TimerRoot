@@ -80,10 +80,10 @@ def read_tokens(d, t, idx_pos):
     return toks
 
 
-def parse_names(d, tokens, start, end):
+def parse_names(d, tokens, start, end, want=0):
     """6.12 规则：长度字节最高位为 1 表示两字节长度。"""
     names, p, big = [], start, 0
-    while p < end:
+    while p < end and (not want or len(names) < want):
         ln = d[p]
         p += 1
         if ln == 0:
@@ -165,17 +165,20 @@ def main():
         if walk(s, 256, m_start) == s + m1:
             cands.append((s, v))
     for s, v in cands:
-        if walk(s, v, m_start) == m_start:
+        # names 流末尾与 markers 之间可能有 0~16 字节对齐 padding
+        # （6.12.69-android16-6 实测差 6 字节），原来要求严格相等会整张表拒收。
+        e = walk(s, v, m_start)
+        if e is not None and 0 <= m_start - e <= 16:
             ns, n_expected = s, v
             break
     if ns is None:
         sys.exit("names_start 未校准")
     print(f"[+] markers @ {m_start:#x}  names @ {ns:#x}  num_syms={n_expected}")
 
-    names, endp, big = parse_names(d, tokens, ns, m_start)
+    names, endp, big = parse_names(d, tokens, ns, m_start, n_expected)
     N = len(names)
     print(f"[+] names: {N} 条（两字节长度的 {big} 条），结束 {endp:#x} / markers {m_start:#x}")
-    if endp != m_start:
+    if not (0 <= m_start - endp <= 16):
         print(f"[!] 终点差 {m_start - endp} 字节")
 
     # relative_base：token_index 之后找页对齐高地址。
