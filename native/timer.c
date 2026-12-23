@@ -1712,8 +1712,8 @@ static int stage_write(unsigned long long target, int mode,
 
 #define SPRAY_THREADS 8
 #define SPRAY_SOCKS 2048
-#define SPRAY_PRE 8000
-#define SPRAY_POST 40000
+#define SPRAY_PRE 2000
+#define SPRAY_POST 8000
 static _Atomic int g_burst, g_burst2, g_stop_spray;
 static int g_pool[SPRAY_SOCKS][2];
 static int g_pool_n;
